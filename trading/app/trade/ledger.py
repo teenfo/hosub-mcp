@@ -8,18 +8,60 @@
 손익은 백테스터와 동일하게 '신호 종목의 역방향 수익률'로 근사 — 일관성 유지).
 장중 30초 주기로 손절/목표 터치를 확인하고, 장 마감에 미청산분을 종가로 정리한다.
 """
+import json
 import logging
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from .. import settings
+from . import exit_policy
 from ..data import store
 
 KST = ZoneInfo("Asia/Seoul")
 log = logging.getLogger(__name__)
 DB_PATH = Path(settings.DATA_DIR) / "trading.db"
+
+
+def _today() -> str:
+    """KST 오늘 — 주문번호 조회의 날짜 범위.
+
+    **주문번호는 날마다 다시 매겨진다.** 실측 2026-11-03(mock): 10/28 0036524~0069848,
+    10/29 0042002~0072233 — 날짜별 범위가 겹친다. 번호만으로 찾으면 오늘 체결이 몇 주
+    전 포지션에 붙는다. 실제로 청산 8건이 다른 날 **다른 종목** 체결가를 가져갔다
+    (0066703: 10/29 S-Oil 122,100 ↔ 10/30 HMM 22,950 이 서로 뒤바뀜, 0060513: 8/24
+    효성중공업 2,800,000 → 8/28 OCI 청산가). 측정에서 '모의 체결가 오염(|청산/진입−1|
+    >30%)' 으로 빼던 8건이 전부 이것이었다. 그래서 주문번호 조회는 모두 그날로 한정한다
+    — 포지션은 opened/closed, 체결 수신은 ts 의 KST 날짜(substr — date() 는 UTC 로
+    바꿔 하루 당긴다, 2026-10 market_returns 사고).
+    """
+    return datetime.now(KST).date().isoformat()
+
+
+def exit_links_from(conn: sqlite3.Connection, day: str) -> dict[str, str]:
+    """{청산 주문번호: 포지션 id} — 그날(KST) 나간 청산 주문(원 주문·잔량 재발주) 전부.
+
+    orders 표를 주어진 연결로 읽는다(`orders.exit_order_links` 와 대사의 기본값이 같은
+    구현을 쓴다). orders.created 는 UTC ISO 라 KST 하루의 시작·끝을 UTC 로 바꿔 자른다 —
+    끝도 자른다: 지난 날을 다시 대사할 때 그 뒤 날의 같은 번호(주문번호는 날마다 다시
+    매겨진다, `_today`)가 섞이지 않게(2026-11-06 소급 정정에서 확인).
+    """
+    d = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=KST)
+    start = d.astimezone(UTC).isoformat()
+    end = (d + timedelta(days=1)).astimezone(UTC).isoformat()
+    out: dict[str, str] = {}
+    rows = conn.execute(
+        "SELECT link_pos, result FROM orders WHERE kind='exit' AND status='sent'"
+        " AND link_pos IS NOT NULL AND created >= ? AND created < ?", (start, end)).fetchall()
+    for link, result in rows:
+        try:
+            ord_no = str((json.loads(result or "{}") or {}).get("ord_no") or "").strip()
+        except (TypeError, ValueError):
+            continue
+        if ord_no:
+            out[ord_no] = str(link)
+    return out
 
 
 def _conn() -> sqlite3.Connection:
@@ -66,7 +108,15 @@ def _conn() -> sqlite3.Connection:
                      # 일주일간 모의 거래가 실계좌 이력과 무표식으로 섞였다 —
                      # 측정 표본을 env 로 자를 수 있어야 판정이 오염되지 않는다.
                      # 과거 행 백필은 서버에서 1회성 SQL(8/6 10:40 경계).
-                     ("env", "TEXT")):
+                     ("env", "TEXT"),
+                     # 청산 주문이 **실제로 판 수량**(NULL = 전량). 실사고 2026-09-29~
+                     # 10-26: 마감 단일가 시장가가 하루 100~250주씩만 체결됐는데
+                     # 원장은 접수 시점에 전량으로 닫고 다음 날 잔량을 다시 편입해,
+                     # KCC건설 하나에 장부상 42,349주 '매도' vs 실제 2,453주가 됐다.
+                     # qty(의도·진입 수량)는 그대로 두고 손익만 이 수량으로 낸다 —
+                     # 같은 날 재발주 체결이 뒤이어 와도 다시 늘릴 수 있게.
+                     ("exit_qty", "INTEGER"),
+                     ("parent_position_id", "TEXT")):
         try:
             conn.execute(f"ALTER TABLE positions ADD COLUMN {col} {ddl}")
         except sqlite3.OperationalError:
@@ -118,11 +168,13 @@ def record_fill(fill: dict) -> bool:
     ord_no = fill.get("ord_no") or ""
     price, qty = fill.get("price") or 0, fill.get("qty") or 0
     updated = False
+    today = _today()                     # 주문번호는 그날 안에서만 유일하다(_today)
     with _conn() as conn:
         row = None
         if ord_no:
             row = conn.execute(
-                "SELECT * FROM positions WHERE ord_no=? AND status='open'", (ord_no,)
+                "SELECT * FROM positions WHERE ord_no=? AND status='open'"
+                " AND substr(opened,1,10)=?", (ord_no, today)
             ).fetchone()
         if row and price > 0 and fill.get("symbol") == row["symbol"]:
             model = row["model_entry"] or price
@@ -138,10 +190,16 @@ def record_fill(fill: dict) -> bool:
             # 청산 체결 — 이론가로 적어 둔 손익을 실체결가로 정정한다.
             # (진입과 주문번호가 다르고 이미 status='closed' 라 위 조회에 걸리지 않는다)
             ex = conn.execute(
-                "SELECT * FROM positions WHERE exit_ord_no=? AND status='closed'",
-                (ord_no,)
+                "SELECT * FROM positions WHERE exit_ord_no=? AND status='closed'"
+                " AND substr(closed,1,10)=?", (ord_no, today)
             ).fetchone()
-            if ex and float(price) != (ex["exit"] or 0):
+            if ex and fill.get("symbol") and fill.get("symbol") != ex["symbol"]:
+                # 체결 종목이 포지션 기준 종목과 다르면(인버스 대체 등) 가격을 덮지 않는다
+                # — 진입 경로·reconcile 의 _substituted 와 같은 규칙. 예전에는 여기만
+                # 종목을 안 봐서 다른 종목 체결가가 청산가로 들어갔다(_today 의 8건).
+                conn.execute(
+                    "UPDATE positions SET exit_fill_confirmed=1 WHERE id=?", (ex["id"],))
+            elif ex and float(price) != (ex["exit"] or 0):
                 net = _net_pnl_pct(ex["side"], ex["entry"], float(price))
                 conn.execute(
                     "UPDATE positions SET exit=?, pnl_pct=?, pnl_krw=?, "
@@ -182,7 +240,9 @@ def _substituted(row, code: str) -> bool:
     return bool(code) and code != str(row["symbol"])
 
 
-def reconcile_executions(execs: list[dict]) -> dict:
+def reconcile_executions(execs: list[dict],
+                         exit_links: dict[str, str] | None = None,
+                         day: str | None = None) -> dict:
     """증권사 체결내역(ka10076)으로 원장의 추정값을 실측으로 확정한다.
 
     지금 원장의 진입·청산가는 주문체결 실시간을 못 받으면 **1분봉 종가 근사**다
@@ -206,8 +266,40 @@ def reconcile_executions(execs: list[dict]) -> dict:
     1,236(−94.0%). 손익은 원 종목 기준으로 이미 계산돼 있어 **숫자만 서로
     어긋난 채 남았다.** 그래서 체결 종목이 다르면 확정 표시와 비용만 채운다.
 
+    ## 청산은 포지션 단위로 합친다 (2026-11-02)
+
+    exit_links: {청산 주문번호: 포지션 id} — `orders.exit_order_links()`. 원 청산
+    주문(`exit_ord_no`)과 잔량 재발주 주문이 같은 포지션에 묶인다. 체결 합계가 포지션
+    수량보다 적으면 `exit_qty` 에 실제 판 수량을 남기고 손익은 그 수량으로 낸다
+    (`apply_actual_costs`). 체결이 **하나도 안 보이는** 청산은 건드리지 않는다 —
+    체결내역 조회(ka10076)가 한 페이지라 '안 보임' 을 '미체결' 로 읽으면 오판한다.
+
+    ## 그날 포지션에만 붙인다 (2026-11-03)
+
+    execs 는 그날(day, KST) 체결이다. 주문번호는 날마다 다시 매겨지므로(`_today`)
+    진입은 그날 연 포지션, 청산은 그날 닫은 포지션에서만 찾는다. 번호만 보던 때는
+    오늘 체결이 지난 포지션에 붙어 그 포지션의 비용·확정 표시를 덮고(실측 진입 6건·
+    청산 10건), 정작 오늘 포지션은 확정되지 않았다. 휴장일(10/5·10/9)에 직전 거래일
+    체결이 휴장일 날짜로 다시 들어온 것도 이제 어느 포지션에도 붙지 않는다.
+
+    ## exit_links 를 안 넘기면 같은 DB 의 주문 표에서 읽는다 (2026-11-04)
+
+    실측 15:49:55: 대시보드 '계좌 대조'(`/api/account/reconcile`)가 표 없이 대사를 돌려
+    재발주 체결이 빠졌고, 장중에 전량으로 맞춰 둔 판 수량이 GRT 1108→200주·OCI 54→7주로
+    되돌아갔다. 부르는 쪽이 잊어도 같은 답이 나오게 기본값을 표로 둔다(표가 없으면 빈 표 —
+    테스트·초기 DB).
+
     반환: {entries, exits} — 각각 갱신한 포지션 수.
     """
+    day = day or _today()
+    if exit_links is None:
+        try:
+            with _conn() as conn:
+                exit_links = exit_links_from(conn, day)
+        except sqlite3.OperationalError:     # orders 표가 아직 없다
+            exit_links = {}
+    links = exit_links
+    exit_groups: dict[str, list[str]] = {}
     agg: dict[str, dict] = {}
     for e in execs:
         ord_no, qty = e.get("ord_no") or "", int(e.get("qty") or 0)
@@ -227,7 +319,8 @@ def reconcile_executions(execs: list[dict]) -> dict:
             if price <= 0:
                 continue
             row = conn.execute(
-                "SELECT * FROM positions WHERE ord_no=?", (ord_no,)).fetchone()
+                "SELECT * FROM positions WHERE ord_no=? AND substr(opened,1,10)=?",
+                (ord_no, day)).fetchone()
             if row:
                 if _substituted(row, a["code"]):
                     conn.execute(
@@ -239,7 +332,7 @@ def reconcile_executions(execs: list[dict]) -> dict:
                 conn.execute(
                     "UPDATE positions SET entry=?, qty=?, slippage_pct=?, "
                     "entry_fee_krw=?, fill_confirmed=1 WHERE id=?",
-                    (round(price, 2), a["qty"],
+                    (price, a["qty"],
                      round((price - model) / model * 100, 4) if model else 0.0,
                      a["fee"], row["id"]),
                 )
@@ -247,25 +340,104 @@ def reconcile_executions(execs: list[dict]) -> dict:
                 entries += 1
                 continue
             ex = conn.execute(
-                "SELECT * FROM positions WHERE exit_ord_no=? AND status='closed'",
-                (ord_no,)).fetchone()
-            if ex:
-                if _substituted(ex, a["code"]):
-                    conn.execute(
-                        "UPDATE positions SET exit_fee_krw=?, tax_krw=?, "
-                        "exit_fill_confirmed=1 WHERE id=?",
-                        (a["fee"], a["tax"], ex["id"]))
-                    exits += 1
-                    continue
+                "SELECT id FROM positions WHERE exit_ord_no=? AND status='closed'"
+                " AND substr(closed,1,10)=?", (ord_no, day)).fetchone()
+            pid = links.get(ord_no) or (ex["id"] if ex else None)
+            if pid:
+                exit_groups.setdefault(pid, []).append(ord_no)
+        # 청산은 **포지션 단위로 합친다** — 원 청산 주문 + 잔량 재발주(orders.link_pos)
+        # 의 체결이 한 포지션의 매도다. 주문번호 하나만 보면 재발주분이 통째로
+        # 빠지고(실측 2026-09-29: 원 주문 취소 → 재발주분만 15:30 체결), 체결 수량이
+        # 포지션 수량보다 적으면 그만큼만 판 것이다(exit_qty).
+        for pid, ords in exit_groups.items():
+            ex = conn.execute(
+                "SELECT * FROM positions WHERE id=? AND status='closed'",
+                (pid,)).fetchone()
+            if ex is None:
+                continue
+            g = {"amt": 0.0, "qty": 0, "fee": 0.0, "tax": 0.0}
+            for o in ords:
+                for k in g:
+                    g[k] += agg[o][k]
+            code = agg[ords[0]]["code"]
+            if _substituted(ex, code):
                 conn.execute(
-                    "UPDATE positions SET exit=?, exit_fee_krw=?, tax_krw=?, "
+                    "UPDATE positions SET exit_fee_krw=?, tax_krw=?, "
                     "exit_fill_confirmed=1 WHERE id=?",
-                    (round(price, 2), a["fee"], a["tax"], ex["id"]),
-                )
+                    (g["fee"], g["tax"], ex["id"]))
                 exits += 1
+                continue
+            if g["qty"] <= 0:
+                continue
+            price = g["amt"] / g["qty"]
+            want = int(ex["qty"] or 0)
+            exit_qty = g["qty"] if 0 < g["qty"] < want else None
+            if exit_qty is not None and ex["exit_qty"] != exit_qty:
+                log.warning("부분 청산 체결 %s %s: 원장 %d주 중 %d주 — 잔량은 residual 로",
+                            ex["name"], ex["symbol"], want, exit_qty)
+            conn.execute(
+                "UPDATE positions SET exit=?, exit_fee_krw=?, tax_krw=?, "
+                "exit_fill_confirmed=1, exit_qty=? WHERE id=?",
+                (price, g["fee"], g["tax"], exit_qty, ex["id"]),
+            )
+            exits += 1
     if entries or exits:
         apply_actual_costs()
     return {"entries": entries, "exits": exits}
+
+
+def link_residual_parent(conn, pid: str) -> bool:
+    """Link only a unique, quantity/price/environment-matched residual predecessor.
+
+    Ambiguous inventory stays unallocated; never force a daily difference into a trade.
+    """
+    r = conn.execute("SELECT * FROM positions WHERE id=?", (pid,)).fetchone()
+    if not r or r["rule"] != "residual" or r["parent_position_id"]:
+        return False
+    candidates = conn.execute(
+        "SELECT * FROM positions p WHERE p.status='closed' AND p.env=? "
+        "AND COALESCE(NULLIF(p.exec_symbol,''),p.symbol)=? AND p.side='long' "
+        "AND p.closed<=? AND p.exit_qty IS NOT NULL AND p.exit_fill_confirmed=1 "
+        "AND p.fill_confirmed=1 AND p.entry_fee_krw IS NOT NULL "
+        "AND p.qty-p.exit_qty=? AND abs(p.entry-?)<0.011 "
+        "AND NOT EXISTS (SELECT 1 FROM positions c WHERE c.parent_position_id=p.id "
+        "AND c.status!='void')",
+        (r["env"], executed_symbol(r), r["opened"], r["qty"], r["entry"])).fetchall()
+    if len(candidates) != 1:
+        return False
+    parent = candidates[0]
+    conn.execute("UPDATE positions SET parent_position_id=?, entry_fee_krw=? WHERE id=?",
+                 (parent["id"], parent["entry_fee_krw"] * r["qty"] / parent["qty"], pid))
+    return True
+
+
+def positions_closed_on(day: str) -> list[dict]:
+    with _conn() as conn:
+        return [_row(r) for r in conn.execute(
+            "SELECT * FROM positions WHERE status='closed' AND substr(closed,1,10)=? "
+            "ORDER BY opened", (day,))]
+
+
+def cost_breakdown(row: dict) -> dict:
+    """Actual fills already contain slippage. Missing fees are unknown, not zero."""
+    qty = int(row.get("qty") or 0)
+    sold = row.get("exit_qty") if row.get("exit_qty") is not None else qty
+    entry, exit_px = float(row.get("entry") or 0), float(row.get("exit") or 0)
+    confirmed = bool(row.get("fill_confirmed") and row.get("exit_fill_confirmed")
+                     and 0 < sold <= qty and entry > 0 and exit_px > 0
+                     and not _substituted(row, executed_symbol(row)))
+    gross = (exit_px-entry)*sold*(-1 if row.get("side") == "short" else 1) if confirmed else None
+    known = confirmed and all(row.get(k) is not None for k in
+                              ("entry_fee_krw", "exit_fee_krw", "tax_krw"))
+    fee = row["entry_fee_krw"]*sold/qty + row["exit_fee_krw"] if known else None
+    tax = row["tax_krw"] if known else None
+    # Configured-cost scenario is a comparison, never an actual broker result.
+    scenario = (gross - (entry+exit_px)*sold*settings.COSTS.get("commission_pct", .015)/100
+                - exit_px*sold*settings.COSTS.get("sell_tax_pct", .20)/100) if confirmed else None
+    return {"gross_pnl_krw": gross, "commission_krw": fee, "tax_krw": tax,
+            "actual_net_pnl_krw": gross-fee-tax if known else None,
+            "configured_cost_net_krw": scenario,
+            "cost_status": "actual" if known else "unverified", "sold_qty": sold}
 
 
 def apply_actual_costs() -> int:
@@ -276,14 +448,28 @@ def apply_actual_costs() -> int:
     """
     n = 0
     with _conn() as conn:
-        rows = conn.execute(
-            "SELECT * FROM positions WHERE status='closed'"
-            " AND fill_confirmed=1 AND exit_fill_confirmed=1").fetchall()
+        # Parent cost is allocated, never duplicated. Unknown residual basis stays unknown.
+        for child in conn.execute("SELECT * FROM positions WHERE parent_position_id IS NOT NULL ORDER BY opened").fetchall():
+            parent = conn.execute("SELECT * FROM positions WHERE id=?", (child["parent_position_id"],)).fetchone()
+            allocated = conn.execute("SELECT COALESCE(sum(qty),0) FROM positions WHERE parent_position_id=? AND status!='void'", (child["parent_position_id"],)).fetchone()[0]
+            valid = (parent and parent["entry_fee_krw"] is not None and parent["exit_qty"] is not None
+                     and allocated <= parent["qty"]-parent["exit_qty"] and parent["qty"] > 0)
+            fee = parent["entry_fee_krw"]*child["qty"]/parent["qty"] if valid else None
+            conn.execute("UPDATE positions SET entry_fee_krw=? WHERE id=?", (fee, child["id"]))
+        rows = conn.execute("SELECT * FROM positions WHERE status='closed' AND fill_confirmed=1 AND exit_fill_confirmed=1").fetchall()
         for r in rows:
-            fee = (r["entry_fee_krw"] or 0) + (r["exit_fee_krw"] or 0)
-            krw = actual_pnl_krw(r["side"], r["entry"], r["exit"], r["qty"],
+            # 부분 청산이면 판 수량만큼만 실현이다 — 진입 비용도 그 비율만
+            # (나머지 수량은 residual 로 다시 편입돼 따로 실현된다).
+            qty = int(r["qty"] or 0)
+            sold = r["exit_qty"] if r["exit_qty"] is not None else qty
+            if not 0 < sold <= qty or any(r[k] is None for k in
+                    ("entry_fee_krw", "exit_fee_krw", "tax_krw")):
+                continue
+            ratio = sold / qty
+            fee = (r["entry_fee_krw"] or 0) * ratio + (r["exit_fee_krw"] or 0)
+            krw = actual_pnl_krw(r["side"], r["entry"], r["exit"], sold,
                                  fee, r["tax_krw"] or 0)
-            cost_basis = (r["entry"] or 0) * (r["qty"] or 0)
+            cost_basis = (r["entry"] or 0) * sold
             pct = (krw / cost_basis * 100) if cost_basis else 0.0
             if (round(krw, 1), round(pct, 4)) == (r["pnl_krw"], r["pnl_pct"]):
                 continue
@@ -395,22 +581,35 @@ def fill_price_of(ord_no: str) -> float | None:
     if not ord_no:
         return None
     with _conn() as conn:
+        # 그날 수신분만 — 지난날 같은 번호의 체결가가 오늘 청산가가 되던 경로(_today)
         row = conn.execute(
             "SELECT price FROM exec_fills WHERE ord_no=? AND price>0 "
-            "ORDER BY ts DESC LIMIT 1", (ord_no,)
+            "AND substr(ts,1,10)=? ORDER BY ts DESC LIMIT 1", (ord_no, _today())
         ).fetchone()
     return float(row["price"]) if row else None
 
 
 def filled_qty(ord_no: str) -> int:
-    """그 주문번호로 지금까지 수신한 체결 수량 합. 최유리지정가 청산의
-    미체결 잔량 판정용 — price>0 이 체결 행이다(접수 이벤트는 price 0)."""
+    """그 주문번호로 지금까지 수신한 체결 수량 — 청산 미체결 잔량 판정용.
+    price>0 이 체결 행이다(접수 이벤트는 price 0).
+
+    **누계의 최댓값이다, 합이 아니다** (2026-11-05). 실측(mock): 주문체결 실시간의
+    체결량(FID 911)은 누계로 온다 — 0022327 은 1·2·47주, 0022943 은 48·100·…·261주로
+    마지막 값이 증권사 체결(47·261주)과 같다(진입 쪽 `record_fill` 도 이미 누계로 qty 를
+    덮는다). 합으로 세던 종전 구현은 1+2+47=50 으로 읽어 시장가 재발주를 3주 적게(261)
+    냈고, 그 3주가 고아로 남아 10분 뒤 잔량 장중 매도로 다시 팔렸다(아이크래프트 11/5).
+    체결량이 낱건으로 오는 환경이라면 최댓값은 덜 센다 — 그때 재발주는 계좌 보유로
+    잘리므로(`orders._cap_by_holdings`) 과매도가 되지 않는다.
+    """
     if not ord_no:
         return 0
     with _conn() as conn:
+        # 그날 수신분만 — 지난날 같은 번호의 체결이 섞이면 잔량을 작게 읽어
+        # 시장가 재발주를 건너뛰고 고아 잔량을 남긴다(_today)
         row = conn.execute(
-            "SELECT COALESCE(SUM(qty), 0) FROM exec_fills"
-            " WHERE ord_no=? AND price>0", (ord_no,)).fetchone()
+            "SELECT COALESCE(MAX(qty), 0) FROM exec_fills"
+            " WHERE ord_no=? AND price>0 AND substr(ts,1,10)=?",
+            (ord_no, _today())).fetchone()
     return int(row[0] or 0)
 
 
@@ -465,14 +664,7 @@ def monitor(price_of) -> int:
 def max_hold_min(rule: str) -> int:
     """그 규칙의 최대 보유 시간(분). 0 이면 시간 손절 없음.
     규칙별 설정이 전역 기본값(rules.max_hold_min)을 덮어쓴다."""
-    cfg = settings.RULES
-    r = cfg.get(rule)
-    v = r.get("max_hold_min") if isinstance(r, dict) and "max_hold_min" in r \
-        else cfg.get("max_hold_min", 0)
-    try:
-        return max(0, int(v or 0))
-    except (TypeError, ValueError):
-        return 0
+    return exit_policy.max_hold_min(rule, settings.RULES or {})
 
 
 def hold_since(row) -> str:
@@ -504,49 +696,9 @@ def held_minutes(opened: str, now: datetime | None = None) -> float | None:
     return (now - t).total_seconds() / 60
 
 
-def refit_lines(side: str, model_entry: float, entry: float, stop: float,
-                target: float, lo: float, hi: float) -> tuple[float, float] | None:
-    """체결가가 확정된 뒤 손절·목표를 **실측 진입가 기준**으로 다시 본다.
-
-    신호 단계의 손절폭 대역 검사(`rules.evaluate_all`)는 모델 진입가로 한다.
-    체결가는 그 뒤에 정해지고, 슬리피지가 폭을 대역 밖으로 밀어낼 수 있다.
-    **진입 전이라면 폐기했을 폭을 진입 후에는 아무도 다시 보지 않는다.**
-
-    실측 2026-07-27~31: 107건 중 17건이 체결 후 1.0~2.5% 밖이었고, 슬리피지가
-    폭을 최대 0.94%p 밀어냈다. 대역의 양쪽 끝은 각각 "비용을 못 이긴다"와
-    "목표가 하루 변동폭 밖이다" 를 뜻하므로, 밖으로 나간 폭은 그대로 두면
-    진입 시점에 이미 결론이 난 거래가 된다.
-
-    대역 **안이면 손절선을 그대로 둔다** — 대개 구조적 수준(레인지 저점·스윙
-    저점)이고 옮기면 근거가 사라진다. 밖일 때만 가장 가까운 경계로 당기고,
-    목표는 원래 설계한 손익비 R 을 유지하도록 다시 만든다.
-
-    반환: 새 (손절선, 목표가). 손댈 필요가 없으면 None.
-    """
-    if not (lo or hi):
-        return None
-    if not (model_entry and entry and stop) or entry <= 0 or model_entry <= 0:
-        return None
-    long = side == "long"
-    # 체결가가 이미 손절선을 넘어 버렸다면 옮기지 않는다. 손절선을 다시 그으면
-    # '즉시 청산될 자리' 가 '한 번 더 잃을 자리' 로 바뀐다 — 실거래에 닿는
-    # 판단은 보수적인 쪽으로 둔다.
-    if (long and entry <= stop) or (not long and entry >= stop):
-        return None
-    width = round(abs(entry - stop) / entry * 100, 4)
-    if (not lo or width >= lo) and (not hi or width <= hi):
-        return None
-    want = min(max(width, lo or width), hi or width)
-    # 원 설계의 손익비. 목표가 없거나 손절폭이 0이면 R 을 복원할 수 없다 —
-    # 그때는 목표를 건드리지 않는다(폭만 고친다).
-    base = abs(model_entry - stop)
-    r = abs(target - model_entry) / base if base > 0 and target else None
-    new_stop = entry * (1 - want / 100) if long else entry * (1 + want / 100)
-    new_target = target
-    if r is not None:
-        new_target = (entry * (1 + want * r / 100) if long
-                      else entry * (1 - want * r / 100))
-    return round(new_stop, 2), round(float(new_target), 2)
+# 체결 후 재검증 공식은 실전·백테스트 공용 모듈로 옮겼다(2026-09-28) — 이 이름은
+# 호출부·테스트 호환을 위해 남긴다. 근거·실측은 exit_policy.refit_lines docstring.
+refit_lines = exit_policy.refit_lines
 
 
 def _apply_refit(conn, row, entry: float) -> bool:
@@ -618,10 +770,8 @@ def set_lines(pos_id: str, stop: float | None, target: float | None,
         # 깎았다. 시계를 늘릴 근거는 "이익을 확정했다" 이지 "잠깐 올랐다" 가 아니다.
         prev_stop = row["stop_live"] if row["stop_live"] is not None else row["stop"]
         entry = float(row["entry"] or 0)
-        in_profit = stop is not None and entry > 0 and (
-            float(stop) > entry if row["side"] == "long" else float(stop) < entry)
-        moved = ts if (stop is not None and float(stop) != float(prev_stop)
-                       and in_profit) else row["stop_moved"]
+        moved = ts if (stop is not None and exit_policy.stop_moved_in_profit(
+            row["side"], entry, float(prev_stop), float(stop))) else row["stop_moved"]
         conn.execute(
             "UPDATE positions SET stop_live=?, target_live=?, lines_updated=?, "
             "stop_moved=? WHERE id=?", (stop, target, ts, moved, pos_id))
@@ -649,10 +799,7 @@ def due_exits(price_of, now: datetime | None = None) -> list[dict]:
         if p is None:
             continue
         stop, target = effective_lines(row)
-        if row["side"] == "long":
-            reason = "stop" if p <= stop else ("target" if p >= target else None)
-        else:
-            reason = "stop" if p >= stop else ("target" if p <= target else None)
+        reason = exit_policy.line_hit(row["side"], p, p, stop, target)
         px = None
         if reason:
             px = float(stop if reason == "stop" else target)
@@ -741,6 +888,8 @@ def _row(r) -> dict:
     """원장 행 → 화면·일지가 쓰는 dict. 파생 필드는 여기 한 곳에서 붙인다."""
     d = dict(r)
     d["outcome"] = outcome(d)
+    if d.get("status") == "closed":
+        d["costs"] = cost_breakdown(d)
     return d
 
 

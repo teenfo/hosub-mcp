@@ -132,12 +132,13 @@ async def test_일지가_집계_전에_대사를_돌린다(env, monkeypatch, tmp
 
     monkeypatch.setattr(journal, "DB_PATH", tmp_path / "trading.db")
     monkeypatch.setattr(journal, "JOURNAL_DIR", tmp_path / "journal")
-    monkeypatch.setattr(settings, "KIWOOM_APP_KEY", "k")
+    monkeypatch.setattr(settings, "KIWOOM_APP_KEY", "")
     order = []
 
-    async def _execs():
+    async def _execs(day):
+        assert day == "2026-07-29"
         order.append("reconcile")
-        return {}
+        return True
 
     def _build(day=None):
         order.append("build")
@@ -145,7 +146,7 @@ async def test_일지가_집계_전에_대사를_돌린다(env, monkeypatch, tmp
                 "positions": [], "carried": [], "summary": {}}
 
     from app.kiwoom import client as client_mod
-    monkeypatch.setattr(client_mod.client, "executions", _execs)
+    monkeypatch.setattr(journal, "_reconcile_first", _execs)
     monkeypatch.setattr(journal, "build", _build)
 
     await journal.generate("2026-07-29", with_summary=False)
@@ -157,7 +158,7 @@ async def test_대사_실패해도_일지는_만들되_사실에_남긴다(env, 
 
     monkeypatch.setattr(journal, "DB_PATH", tmp_path / "trading.db")
     monkeypatch.setattr(journal, "JOURNAL_DIR", tmp_path / "journal")
-    monkeypatch.setattr(settings, "KIWOOM_APP_KEY", "k")
+    monkeypatch.setattr(settings, "KIWOOM_APP_KEY", "")
 
     async def _execs():
         raise RuntimeError("조회 실패")
@@ -167,7 +168,7 @@ async def test_대사_실패해도_일지는_만들되_사실에_남긴다(env, 
 
     entry = await journal.generate("2026-07-29", with_summary=False)
     assert entry["date"] == "2026-07-29"
-    assert any("대사에 실패" in f for f in entry["facts"]), \
+    assert any("체결 재대사를 완료하지 못" in f for f in entry["facts"]), \
         "모델 비용 기준임을 조용히 넘기면 안 된다"
 
 
@@ -302,7 +303,8 @@ async def test_잔량_폴백은_취소_후_시장가로_던진다(env, monkeypat
     _install(monkeypatch, spy)
     with ledger._conn() as conn:                  # 부분 체결 3주 수신 시늉
         conn.execute("INSERT INTO exec_fills VALUES (?,?,?,?,?,?,?)",
-                     ("t", "O1", "005930", 10_050.0, 3, "체결", 0))
+                     (datetime.now(KST).isoformat(timespec="seconds"),   # 오늘 수신분
+                      "O1", "005930", 10_050.0, 3, "체결", 0))
     pos = ledger.positions(status="open")[0]
     await orders._best_exit_fallback(pos, "005930", "O1", 10, wait_sec=0)
     assert spy.cancels == ["O1"]
@@ -315,7 +317,8 @@ async def test_전량_체결이면_폴백은_아무것도_안_한다(env, monkey
     _install(monkeypatch, spy)
     with ledger._conn() as conn:
         conn.execute("INSERT INTO exec_fills VALUES (?,?,?,?,?,?,?)",
-                     ("t", "O1", "005930", 10_050.0, 5, "체결", 0))
+                     (datetime.now(KST).isoformat(timespec="seconds"),
+                      "O1", "005930", 10_050.0, 5, "체결", 0))
     pos = ledger.positions(status="open")[0]
     await orders._best_exit_fallback(pos, "005930", "O1", 5, wait_sec=0)
     assert spy.cancels == [] and spy.calls == []

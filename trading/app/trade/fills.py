@@ -22,6 +22,7 @@
        놓친 청산    (계좌 0 + 매도 체결 존재 → fills 가격으로 청산 기록)
        수동 매매    (주문번호가 원장에 없는 체결 → rule='external' 포지션.
                      손절·목표 없음 — **감시·기록만 하고 자동 청산하지 않는다**)
+       잔량 고아    (계좌 보유 > 원장 오픈 합 → rule='residual' 포지션, 2026-09-28)
   ③ reconcile_executions — 기존 멱등 대사(실체결가·실비용 확정). ②가 붙인
        exit_ord_no 도 같은 사이클에 확정된다
   ④ store_daily      — 증권사 계산 실현손익(ka10074, 순액) 저장.
@@ -37,7 +38,7 @@
 import hashlib
 import logging
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from .. import settings
@@ -208,16 +209,45 @@ def broker_realized_today(now: datetime | None = None,
 # --------------------------------------------------------------------------
 # 원장 정렬 — 사실(fills)에 맞춰 positions 를 고친다
 # --------------------------------------------------------------------------
+def _exit_owners(day: str, exit_links: dict[str, str] | None) -> dict[str, str]:
+    """{매도 주문번호: 그 매도가 속한 포지션 id} — 그날 원장이 이미 아는 청산.
+
+    그날 닫힌 포지션의 exit_ord_no + 그날 나간 청산 주문 표(원 주문·잔량 재발주).
+    주문 표가 우선이다 — 발주 시점에 어느 포지션의 매도인지 적어 둔 원본이고,
+    exit_ord_no 는 ② 의 추정으로도 붙을 수 있다.
+    """
+    from . import ledger
+
+    with ledger._conn() as conn:
+        out = {str(r[1]): str(r[0]) for r in conn.execute(
+            "SELECT id, exit_ord_no FROM positions WHERE exit_ord_no IS NOT NULL"
+            " AND exit_ord_no != '' AND substr(closed,1,10)=?", (day,))}
+    out.update(exit_links or {})
+    return out
+
+
 def sync_from_fills(day: str | None = None, holdings: dict[str, int] | None = None,
-                    now: datetime | None = None) -> dict:
-    """반환: {"ghost": n, "missed_exit": n, "external": n, "external_closed": n}."""
+                    now: datetime | None = None,
+                    holding_info: dict[str, dict] | None = None,
+                    exit_grace: set[str] | None = None,
+                    exit_links: dict[str, str] | None = None) -> dict:
+    """반환: {"ghost", "missed_exit", "external", "external_closed",
+    "residual", "residual_cleared"} 건수.
+
+    holding_info: {종목: {"avg_price", "name"}} — 잔량 편입(④)의 진입가·이름.
+    exit_grace: 청산 매도가 아직 진행 중일 수 있는 종목 — ④ 판정에서 뺀다
+        (orders.recent_exit_symbols + orders.working_exit_symbols).
+    exit_links: {청산 주문번호: 포지션 id} — 그날 나간 청산 주문(orders.exit_order_links).
+        ② 가 다른 포지션의 매도를 가져가지 않게, ③ 이 재발주 매도를 외부로 읽지 않게.
+    """
     from . import ledger
 
     day = day or datetime.now(KST).date().isoformat()
     now = now or datetime.now(KST)
     fills = today_fills(day)
     fill_ords = {f["ord_no"] for f in fills if f["ord_no"]}
-    out = {"ghost": 0, "missed_exit": 0, "external": 0, "external_closed": 0}
+    out = {"ghost": 0, "missed_exit": 0, "external": 0, "external_closed": 0,
+           "residual": 0, "residual_cleared": 0}
 
     with ledger._conn() as conn:
         open_rows = [dict(r) for r in conn.execute(
@@ -244,13 +274,20 @@ def sync_from_fills(day: str | None = None, holdings: dict[str, int] | None = No
 
     # ② 놓친 청산 — 계좌 보유 0 + 그 종목 매도 체결이 포지션 수량 이상.
     #    holdings 는 명시적 0 이어야 한다(조회 실패 None 이면 아무것도 안 한다).
+    #    **다른 포지션의 청산으로 이미 알려진 매도는 세지 않는다**(2026-11-03). 실측
+    #    (mock): KCC건설 잔량 674주 시장가가 09:06~09:19 에 조금씩 체결되는 사이 남은
+    #    주식이 잔량으로 다시 편입됐고, 매도가 끝나자 여기서 그 행을 **원 포지션의 재발주
+    #    주문번호로** 닫았다. 대사는 exit_ord_no 를 먼저 보므로 그 주문 674주 체결이
+    #    통째로 새 행(178주)에 붙고 원 포지션은 496주에서 멈췄다(비용 이중 계상).
     from . import ledger as _lg
     if holdings is not None:
+        owner = _exit_owners(day, exit_links)
         for p in [r for r in _lg.positions(status="open", limit=200)]:
             sym = _lg.executed_symbol(p)
             if holdings.get(sym, 0) != 0:
                 continue
-            sells = [f for f in fills if f["code"] == sym and f["side"] == "sell"]
+            sells = [f for f in fills if f["code"] == sym and f["side"] == "sell"
+                     and owner.get(f["ord_no"], p["id"]) == p["id"]]
             qty = sum(f["qty"] for f in sells)
             if qty < int(p.get("qty") or 0) or qty <= 0:
                 continue
@@ -265,13 +302,18 @@ def sync_from_fills(day: str | None = None, holdings: dict[str, int] | None = No
     # ③ 수동(외부) 매매 — 주문번호가 원장 어디에도 없는 체결.
     #    external 포지션 자신의 ord_no 는 제외한다 — 포함하면 다음 동기화에서
     #    그 매수 체결이 '알려진 것'으로 걸러져 왕복 매도를 영영 못 닫는다.
+    #    '알려진' 번호는 **그날** 것만이다 — 주문번호는 날마다 다시 매겨진다
+    #    (ledger._today). 전체 이력과 비교하면 오늘 수동 매수가 몇 주 전 포지션과 번호가
+    #    같다는 이유로 '알려진 것' 이 되어 외부 편입에서 빠진다. 재발주 매도(exit_links)도
+    #    원장이 아는 청산이다 — 같은 날 수동 매수와 엮여 왕복으로 읽히지 않게.
     with ledger._conn() as conn:
         known = {r[0] for r in conn.execute(
             "SELECT ord_no FROM positions WHERE ord_no IS NOT NULL"
-            " AND rule != 'external'")}
+            " AND rule != 'external' AND substr(opened,1,10)=?", (day,))}
         known |= {r[0] for r in conn.execute(
             "SELECT exit_ord_no FROM positions WHERE exit_ord_no IS NOT NULL"
-            " AND rule != 'external'")}
+            " AND rule != 'external' AND substr(closed,1,10)=?", (day,))}
+        known |= set(exit_links or {})
         ext = [f for f in fills if f["ord_no"] and f["ord_no"] not in known]
         by_code: dict[str, list[dict]] = {}
         for f in ext:
@@ -318,6 +360,127 @@ def sync_from_fills(day: str | None = None, holdings: dict[str, int] | None = No
                      round((krw / (b_avg * bq) * 100) if b_avg * bq else 0.0, 4),
                      fee, tax, pid))
                 out["external_closed"] += 1
+
+    if holdings is not None:
+        r = adopt_residuals(holdings, now, holding_info or {}, exit_grace or set())
+        out["residual"], out["residual_cleared"] = r["adopted"], r["cleared"]
+    return out
+
+
+RESIDUAL_RULE = "residual"
+
+# 잔량 장중 매도(사용자 결정 2026-11-02). 종전에는 residual 이 **마감 정리(15:20
+# 동시호가)** 에서만 팔렸다 — 실측 9/30~10/26: 모의 단일가가 KCC건설 3,745주를 하루
+# 100~250주씩만 소화해 4주가 지나도 1,292주가 남았다. 연속매매 구간에 먼저 내고,
+# 마감 정리는 마지막 안전망으로 둔다. at 을 "" 로 두면 끈다(종전 동작).
+RESIDUAL_SELL_DEFAULTS = {"at": "09:05", "max_tries": 3, "gap_min": 10}
+
+
+def residual_sell_due(rows: list[dict], now: datetime,
+                      tries: dict[tuple[str, str], list[datetime]],
+                      cfg: dict | None = None, eod_at: str = "15:20") -> list[dict]:
+    """지금 장중 매도를 낼 residual 포지션 — 순수 판정(발주·기록은 호출자).
+
+    tries: {(날짜, 집행 종목): [시도 시각…]} — 호출자가 들고 있는 하루 상태.
+    **종목 단위**로 센다 — 부분 체결 잔량은 다음 동기화에서 새 residual 행(새 id)으로
+    다시 편입되므로 행 단위로 세면 같은 종목을 무한히 다시 판다.
+    시장가 개장 직후(09:00~)의 호가 공백을 피해 `at` 부터, 마감 정리 시각 전까지만.
+    """
+    from . import ledger
+
+    c = RESIDUAL_SELL_DEFAULTS | (cfg or {})
+    at = str(c.get("at") or "")
+    if not at:
+        return []
+    hhmm = now.strftime("%H:%M")
+    if not (at <= hhmm < (eod_at or "15:20")):
+        return []
+    try:
+        max_tries = int(c.get("max_tries", 3))
+        gap = timedelta(minutes=float(c.get("gap_min", 10)))
+    except (TypeError, ValueError):
+        return []
+    day = now.date().isoformat()
+    out: list[dict] = []
+    for p in rows:
+        if p.get("rule") != RESIDUAL_RULE or p.get("exit_pending"):
+            continue
+        hist = tries.get((day, ledger.executed_symbol(p)), [])
+        if len(hist) >= max_tries:
+            continue
+        if hist and now - hist[-1] < gap:
+            continue
+        out.append(p)
+    return out
+
+
+def adopt_residuals(holdings: dict[str, int], now: datetime,
+                    holding_info: dict[str, dict], exit_grace: set[str]) -> dict:
+    """④ 원장 없는 보유(잔량 고아)를 `rule='residual'` 포지션으로 편입한다.
+
+    실사고 2026-09-28(mock): 시장가 청산이 일부만 체결됐는데 원장은 접수만 보고
+    닫혔다(KCC건설 680주 중 18주 체결 등). 잔량의 매수 주문번호는 원장이
+    **알고 있으므로** ③ 외부 매매 판정에 안 걸리고, 계좌엔 있는데 원장엔 없는
+    보유가 2주 넘게 쌓여 자산의 98%를 묶었다 — 신규 매수 전부 증거금 부족.
+
+    판정: 계좌 보유 − 같은 집행 종목의 오픈 포지션 합(잔량 행 제외) > 0.
+    편입 행은 손절·목표가 없다 — 외부 포지션과 같이 **데스크 자동 청산 대상이
+    아니고**, 화면에 보여 사람이 청산 버튼을 누를 수 있다. 단 마감 정리(eod)와
+    손실 전량 정리(loss_flat)는 오픈 포지션 전부를 닫으므로 이것도 닫힌다 —
+    '오버나이트 없음' 설계 전제 그대로다(외부 포지션과 같은 취급).
+
+    잔량이 사라지면(사람이 HTS 로 팔았거나 다른 경로로 정리) void 로 정리한다 —
+    실현손익의 원본은 broker_daily 이고, 이 행은 '보이게 하는' 장치다.
+    끄려면 config execution.residual_adopt: false.
+    """
+    from . import ledger
+
+    out = {"adopted": 0, "cleared": 0}
+    if not settings.CONFIG.get("execution", {}).get("residual_adopt", True):
+        return out
+    with ledger._conn() as conn:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM positions WHERE status='open'")]
+        managed: dict[str, int] = {}
+        residual_rows: dict[str, dict] = {}
+        for p in rows:
+            sym = ledger.executed_symbol(p)
+            if p.get("rule") == RESIDUAL_RULE:
+                residual_rows[sym] = p
+            else:
+                managed[sym] = managed.get(sym, 0) + int(p.get("qty") or 0)
+        for sym in sorted(set(holdings) | set(residual_rows)):
+            if sym in exit_grace:
+                continue                 # 방금 판 종목 — 잔고 반영 전일 수 있다
+            extra = int(holdings.get(sym, 0) or 0) - managed.get(sym, 0)
+            row = residual_rows.get(sym)
+            if extra > 0 and row is None:
+                info = holding_info.get(sym) or {}
+                avg = float(info.get("avg_price") or 0)
+                pid = f"res{now.strftime('%Y%m%d%H%M')}{sym}"
+                conn.execute(
+                    "INSERT OR IGNORE INTO positions (id, opened, symbol, name, rule,"
+                    " side, qty, model_entry, entry, stop, target, status, ord_no,"
+                    " fill_confirmed, slippage_pct, env)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (pid, now.isoformat(timespec="seconds"), sym,
+                     info.get("name") or sym, RESIDUAL_RULE, "long", extra,
+                     avg, avg, None, None, "open", None, 1, 0.0,
+                     settings.KIWOOM_ENV))
+                ledger.link_residual_parent(conn, pid)
+                out["adopted"] += 1
+                log.warning("원장 없는 보유 편입(residual): %s %s %d주 @ %.0f — "
+                            "자동 청산 없음, 마감 정리 대상", info.get("name") or sym,
+                            sym, extra, avg)
+            elif extra > 0 and int(row["qty"] or 0) != extra:
+                conn.execute("UPDATE positions SET qty=? WHERE id=?", (extra, row["id"]))
+            elif extra <= 0 and row is not None:
+                conn.execute(
+                    "UPDATE positions SET status='void', closed=?,"
+                    " exit_reason='residual_cleared' WHERE id=?",
+                    (now.isoformat(timespec="seconds"), row["id"]))
+                out["cleared"] += 1
+                log.info("잔량 해소 확인(residual void): %s %s", row.get("name"), sym)
     return out
 
 
