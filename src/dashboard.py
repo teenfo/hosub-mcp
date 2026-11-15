@@ -14,6 +14,8 @@ import hmac
 import json
 import os
 import re
+import secrets
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -28,7 +30,7 @@ from starlette.responses import (
 )
 from starlette.routing import Route
 
-from . import gateway, jw, service_ops, sysinfo
+from . import gateway, jw, service_ops, sysinfo, vod
 from .context import AppContext
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
@@ -713,6 +715,99 @@ def build_routes(ctx: AppContext, password: str) -> list[Route]:
             return Response(status_code=404)
         return FileResponse(target, headers=_cache_headers(name))
 
+
+    # --- 영상 VOD (src/vod.py) ------------------------------------------------
+    # 업로드·이름변경·삭제는 로그인 뒤에만 있다. 시청은 Caddy 가 /v/<키>/ 로
+    # public/ 을 정적으로 낸다 — 이 프로세스는 시청 트래픽을 받지 않는다.
+    _VOD_MAX_UPLOAD = int(float(os.environ.get("HOSUB_VOD_MAX_UPLOAD_GB", "30")) * 1024**3)
+    _VOD_MIN_FREE = 5 * 1024**3  # 업로드 후에도 이만큼은 남긴다(변환 출력 자리)
+
+    async def api_vod(request):
+        if (d := _require_auth_json(request)):
+            return d
+        base = vod.root()
+        if not base.is_dir():
+            return JSONResponse({"ok": False, "error": f"VOD 저장소가 없습니다: {base}"})
+        lib = await run_in_threadpool(vod.list_library, base)
+        return JSONResponse({"ok": True, **lib})
+
+    async def api_vod_upload(request):
+        """원본 파일 업로드. 본문 = 파일 바이트 그대로(멀티파트 아님), ?name=<파일명>."""
+        if (d := _require_auth_json(request)):
+            return d
+        base = vod.root()
+        name = vod.safe_filename(request.query_params.get("name", ""))
+        if name is None:
+            return JSONResponse({"ok": False, "error": "영상 파일(mp4·mov·mkv 등)만 올릴 수 있습니다."}, status_code=400)
+        try:
+            length = int(request.headers.get("content-length") or 0)
+        except ValueError:
+            length = 0
+        if length > _VOD_MAX_UPLOAD:
+            return JSONResponse({"ok": False, "error": f"파일이 너무 큽니다 (상한 {_VOD_MAX_UPLOAD // 1024**3}GB)."}, status_code=413)
+        vod.ensure_dirs(base)
+        free = shutil.disk_usage(base).free
+        if length and free - length < _VOD_MIN_FREE:
+            return JSONResponse({"ok": False, "error": "저장 공간이 부족합니다."}, status_code=507)
+
+        part = base / "inbox" / f".up-{secrets.token_hex(6)}-{name}.part"
+        written = 0
+        try:
+            with open(part, "wb") as f:
+                async for chunk in request.stream():
+                    written += len(chunk)
+                    if written > _VOD_MAX_UPLOAD:
+                        raise ValueError("too_large")
+                    f.write(chunk)
+        except ValueError:
+            part.unlink(missing_ok=True)
+            return JSONResponse({"ok": False, "error": "파일이 너무 큽니다."}, status_code=413)
+        except Exception:
+            # 연결 끊김(ClientDisconnect) 등 — 반쯤 받은 파일을 남기지 않는다
+            part.unlink(missing_ok=True)
+            raise
+        if written == 0 or (length and written != length):
+            part.unlink(missing_ok=True)
+            return JSONResponse({"ok": False, "error": "업로드가 중간에 끊겼습니다. 다시 올려 주세요."}, status_code=400)
+        dest = base / "inbox" / name
+        stem, ext = os.path.splitext(name)
+        n = 2
+        while dest.exists():
+            dest = base / "inbox" / f"{stem} ({n}){ext}"
+            n += 1
+        os.replace(part, dest)
+        ctx.audit.log(tool="dash_vod_upload", params={"name": dest.name, "bytes": written}, outcome="ok", risk="low")
+        return JSONResponse({"ok": True, "name": dest.name, "bytes": written})
+
+    async def api_vod_rename(request):
+        if (d := _require_auth_json(request)):
+            return d
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        meta = await run_in_threadpool(vod.rename, vod.root(), request.path_params["key"], str(body.get("title", "")))
+        if meta is None:
+            return JSONResponse({"ok": False, "error": "영상을 찾을 수 없습니다."}, status_code=404)
+        return JSONResponse({"ok": True, "title": meta["title"]})
+
+    async def api_vod_delete(request):
+        if (d := _require_auth_json(request)):
+            return d
+        key = request.path_params["key"]
+        ok = await run_in_threadpool(vod.delete, vod.root(), key)
+        ctx.audit.log(tool="dash_vod_delete", params={"key": key}, outcome="ok" if ok else "not_found", risk="medium")
+        return JSONResponse({"ok": ok}, status_code=200 if ok else 404)
+
+    async def api_vod_failed(request):
+        """실패 항목: POST = 다시 시도, DELETE = 지우기."""
+        if (d := _require_auth_json(request)):
+            return d
+        name = request.path_params["name"]
+        fn = vod.retry_failed if request.method == "POST" else vod.delete_failed
+        ok = await run_in_threadpool(fn, vod.root(), name)
+        return JSONResponse({"ok": ok}, status_code=200 if ok else 404)
+
     return [
         Route("/", index),
         Route("/login", login_page, methods=["GET"]),
@@ -756,6 +851,11 @@ def build_routes(ctx: AppContext, password: str) -> list[Route]:
         Route("/api/jw/usage", api_jw_usage),
         Route("/api/jw/calls", api_jw_calls),
         Route("/api/jw/users/status", api_jw_user_status, methods=["POST"]),
+        Route("/api/vod", api_vod),
+        Route("/api/vod/upload", api_vod_upload, methods=["POST"]),
+        Route("/api/vod/failed/{name}", api_vod_failed, methods=["POST", "DELETE"]),
+        Route("/api/vod/{key}/title", api_vod_rename, methods=["POST"]),
+        Route("/api/vod/{key}", api_vod_delete, methods=["DELETE"]),
         Route("/static/{path:path}", static_file),
     ]
 

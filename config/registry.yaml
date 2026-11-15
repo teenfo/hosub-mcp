@@ -84,6 +84,12 @@ services:
     # 설치·자격 재발급은 deploy/vpn-singbox-install.sh 를 직접 실행해야 한다.
     # 여기 등록하는 목적은 restart_service / read_service_logs 로 **대화로 상태를
     # 볼 수 있게** 하는 것뿐이다(중국에서 SSH 가 불안정할 때 유일한 진단 경로).
+  vod:
+    unit: hosub-vod.service
+    description: "영상 VOD 변환 워커 (src/vod.py — /data/vod/inbox → HLS, https://hosub.duckdns.org/v/<키>/)"
+    # deploy 없음: 코드는 /opt/hosub-mcp 공유 클론이라 update.sh 가 pull 한다.
+    # 워커는 자동 재시작하지 않는다(변환 도중이면 그 영상을 처음부터 다시 하게 됨).
+    # 코드가 바뀌었으면 변환 대기열이 비었을 때 restart_service("vod").
   # 예시) 서비스를 올린 뒤 아래 형태로 추가:
   # bcl-portal:
   #   unit: bcl-portal.service
