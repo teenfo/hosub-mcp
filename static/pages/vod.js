@@ -58,7 +58,7 @@ async function copyText(text, btn) {
 
 export default {
   id: "vod",
-  title: "영상",
+  title: "재생 목록",
   icon: "bi-play-btn",
   async render(container, ctx) {
     const row = el("div", { class: "row g-3" });
@@ -94,12 +94,13 @@ export default {
     // --- 영상 목록 ---
     const libCol = el("div", { class: "col-12" });
     const libCard = el("div", { class: "card shadow-sm" });
-    libCard.appendChild(el("div", { class: "card-header", html: '<i class="bi bi-collection-play"></i> 공개된 영상' }));
+    libCard.appendChild(el("div", { class: "card-header", html: '<i class="bi bi-collection-play"></i> 실시간 재생 목록 <span class="text-secondary small">— 링크를 받은 사람은 로그인 없이 바로 재생</span>' }));
     const libBody = el("div", { class: "card-body" });
     libCard.appendChild(libBody);
     libCol.appendChild(libCard);
 
-    row.append(upCol, qCol, libCol);
+    // 재생 목록이 이 페이지의 주인공 — 맨 위에 둔다
+    row.append(libCol, upCol, qCol);
 
     let lastLibSig = "";
 
@@ -146,7 +147,7 @@ export default {
     const renderLibrary = (videos) => {
       libBody.innerHTML = "";
       if (!videos.length) {
-        libBody.appendChild(el("div", { class: "text-secondary small" }, "아직 공개된 영상이 없습니다."));
+        libBody.appendChild(el("div", { class: "text-secondary small" }, "아직 재생 가능한 영상이 없습니다."));
         return;
       }
       const list = el("div", { class: "d-flex flex-column gap-3" });

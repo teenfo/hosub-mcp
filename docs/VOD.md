@@ -49,7 +49,19 @@ sudo systemctl reload caddy
 - **제목 변경 / 삭제**: 목록의 버튼. 삭제하면 링크가 즉시 404 가 되고 원본도 지워진다.
 - **대화로**: `python -m src.vod list` 를 `run_command` 로, 로그는 `read_service_logs("vod")`.
 
-## 외장하드로 옮길 때
+## 외장하드(/mnt/hdd)에 있는 영상을 올릴 때
+
+`/mnt/hdd` 는 NTFS 이고 `choho` 만 읽을 수 있게(umask=077) 마운트돼 있어 `hosub` 워커가 직접
+못 읽는다. 하드의 원본은 건드리지 않고 **사본을 inbox 로 복사**한다(시각 보존 → 30초 대기 없이 바로 대상):
+
+```bash
+sudo cp --preserve=timestamps "/mnt/hdd/<경로>/<영상>.mp4" /data/vod/inbox/
+sudo chown hosub:hosub "/data/vod/inbox/<영상>.mp4"
+```
+
+변환이 끝나면 대시보드 "재생 목록" 페이지에 자동으로 나타난다(목록은 `meta/` 에서 읽는다).
+
+## 저장소를 외장하드로 옮길 때
 
 ```bash
 sudo systemctl stop hosub-vod
