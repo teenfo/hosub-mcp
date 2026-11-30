@@ -1,0 +1,553 @@
+"""영상 VOD — 올린 영상을 HLS 로 변환해 링크로 공개한다.
+
+흐름:
+    대시보드 업로드(또는 inbox/ 에 파일 복사)
+      → 워커(hosub-vod.service)가 HLS 로 변환 (1080p·720p, 회선에 따라 자동 전환)
+      → public/<키>/ 에 게시
+      → Caddy 가 https://hosub.duckdns.org/v/<키>/ 로 정적 서빙 (계정 없음, 링크 공유)
+
+디렉터리 (HOSUB_VOD_ROOT, 기본 /data/vod — 같은 파일시스템이어야 rename 이 원자적이다):
+    inbox/      변환 대기. '.' 으로 시작하거나 .part 로 끝나는 파일은 아직 쓰는 중이라 건너뛴다.
+    work/       변환 중인 원본과 출력(<키>.out/). 워커가 죽으면 재기동 시 inbox/ 로 되돌린다.
+    public/     공개 디렉터리 — Caddy 가 이곳만 낸다. <키>/ 와 _player/(hls.js).
+    meta/       <키>.json — 제목·원본 이름·길이 등. **공개되지 않는다.**
+    originals/  원본 보관(<키>.<확장자>). 화질 설정을 바꿔 재변환할 때 쓴다.
+    failed/     변환 실패한 원본 + <이름>.log
+
+보안:
+    키는 secrets.token_urlsafe(12) — 96비트라 추측할 수 없다. public/ 은 폴더 목록을
+    내지 않으므로(Caddy browse 없음) 링크를 받은 사람만 볼 수 있다. 업로드·이름변경·삭제는
+    대시보드 로그인(세션) 뒤에만 있다.
+
+워커는 CPU 를 오래 쓴다(1시간 영상 ≈ 30~40분). 트레이딩 장중 매매를 방해하지 않도록
+systemd 유닛에서 Nice·CPUWeight·IOSchedulingClass=idle 로 우선순위를 낮춘다.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import logging
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+log = logging.getLogger("hosub.vod")
+
+KST = timezone(timedelta(hours=9))
+REPO_ROOT = Path(__file__).resolve().parent.parent
+HLS_JS = REPO_ROOT / "static" / "vendor" / "hls" / "hls.min.js"
+
+VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".ts", ".mts", ".m2ts", ".wmv", ".flv", ".3gp"}
+_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{16}$")
+_SUBDIRS = ("inbox", "work", "public", "meta", "originals", "failed")
+# inbox 파일이 이만큼 안 바뀌어야 "다 복사됐다"로 본다 (scp·SMB 로 넣는 경우 대비)
+_STABLE_SECONDS = 30
+_TITLE_MAX = 200
+
+# 화질 사다리 — 짧은 변 기준. (짧은 변, 최대 비트레이트 kbps, CRF)
+# 10명 안팎 동시 시청 × 최대 5Mbps = 50Mbps 가 집 업로드 상한의 기준이다.
+_LADDER = ((1080, 5000, 21), (720, 2800, 22))
+_LOW = (1500, 23)  # 720p 미만 원본
+
+
+def root() -> Path:
+    return Path(os.environ.get("HOSUB_VOD_ROOT", "/data/vod"))
+
+
+def public_base() -> str:
+    return os.environ.get("HOSUB_VOD_PUBLIC_BASE", "https://hosub.duckdns.org/v").rstrip("/")
+
+
+def ensure_dirs(base: Path) -> None:
+    for d in _SUBDIRS:
+        (base / d).mkdir(parents=True, exist_ok=True)
+
+
+def new_key() -> str:
+    return secrets.token_urlsafe(12)  # 16자, 96비트
+
+
+def valid_key(key: str) -> bool:
+    return bool(_KEY_RE.match(key or ""))
+
+
+def safe_filename(name: str) -> str | None:
+    """업로드 파일 이름 정리. 경로 성분 제거, 확장자가 영상이 아니면 None."""
+    name = os.path.basename((name or "").replace("\\", "/")).strip()
+    name = re.sub(r"[\x00-\x1f/]", "", name).lstrip(".")
+    if not name or Path(name).suffix.lower() not in VIDEO_EXTS:
+        return None
+    return name[:180]
+
+
+def _now() -> str:
+    return datetime.now(KST).isoformat(timespec="seconds")
+
+
+# --- 메타 ---------------------------------------------------------------------
+
+
+def read_meta(base: Path, key: str) -> dict | None:
+    try:
+        return json.loads((base / "meta" / f"{key}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def write_meta(base: Path, key: str, meta: dict) -> None:
+    p = base / "meta" / f"{key}.json"
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def _dir_size(p: Path) -> int:
+    total = 0
+    for f in p.rglob("*"):
+        try:
+            if f.is_file():
+                total += f.stat().st_size
+        except OSError:
+            pass
+    return total
+
+
+def list_library(base: Path) -> dict:
+    """대시보드용 전체 현황: 게시된 영상 + 대기·변환 중 + 실패."""
+    videos = []
+    for mp in (base / "meta").glob("*.json"):
+        try:
+            m = json.loads(mp.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        key = m.get("key")
+        if not valid_key(key or "") or not (base / "public" / key).is_dir():
+            continue
+        m["url"] = f"{public_base()}/{key}/"
+        videos.append(m)
+    videos.sort(key=lambda m: m.get("created_at", ""), reverse=True)
+
+    queue = []
+    for f in sorted((base / "inbox").iterdir()) if (base / "inbox").is_dir() else []:
+        if f.is_file() and not f.name.startswith(".") and not f.name.endswith(".part"):
+            queue.append({"name": f.name, "size": f.stat().st_size, "state": "queued"})
+    status = _read_status(base)
+    if status:
+        queue.insert(0, {**status, "state": "processing"})
+
+    failed = []
+    if (base / "failed").is_dir():
+        for f in sorted((base / "failed").iterdir()):
+            if f.is_file() and not f.name.endswith(".log"):
+                lg = f.with_name(f.name + ".log")
+                tail = lg.read_text(encoding="utf-8", errors="replace")[-1500:] if lg.exists() else ""
+                failed.append({"name": f.name, "size": f.stat().st_size, "log_tail": tail})
+
+    try:
+        du = shutil.disk_usage(base)
+        disk = {"total": du.total, "used": du.used, "free": du.free}
+    except OSError:
+        disk = None
+    return {"videos": videos, "queue": queue, "failed": failed, "disk": disk, "root": str(base)}
+
+
+def rename(base: Path, key: str, title: str) -> dict | None:
+    meta = read_meta(base, key) if valid_key(key) else None
+    if meta is None:
+        return None
+    meta["title"] = (title or "").strip()[:_TITLE_MAX] or meta.get("title") or "영상"
+    write_meta(base, key, meta)
+    pub = base / "public" / key
+    if pub.is_dir():
+        (pub / "index.html").write_text(render_player(meta), encoding="utf-8")
+    return meta
+
+
+def delete(base: Path, key: str) -> bool:
+    """공개 링크·메타·원본을 모두 지운다. 링크는 즉시 404 가 된다."""
+    if not valid_key(key):
+        return False
+    found = False
+    pub = base / "public" / key
+    if pub.is_dir():
+        # 먼저 이름을 바꿔 공개 경로에서 즉시 빠지게 한 뒤 지운다
+        trash = base / "work" / f".del-{key}-{secrets.token_hex(4)}"
+        os.rename(pub, trash)
+        shutil.rmtree(trash, ignore_errors=True)
+        found = True
+    mp = base / "meta" / f"{key}.json"
+    if mp.exists():
+        mp.unlink()
+        found = True
+    for f in (base / "originals").glob(f"{key}.*"):
+        f.unlink(missing_ok=True)
+        found = True
+    return found
+
+
+def delete_failed(base: Path, name: str) -> bool:
+    name = os.path.basename(name or "")
+    if not name:
+        return False
+    hit = False
+    for f in (base / "failed" / name, base / "failed" / f"{name}.log"):
+        if f.is_file():
+            f.unlink()
+            hit = True
+    return hit
+
+
+def retry_failed(base: Path, name: str) -> bool:
+    name = os.path.basename(name or "")
+    src = base / "failed" / name
+    if not name or not src.is_file():
+        return False
+    os.replace(src, base / "inbox" / name)
+    (base / "failed" / f"{name}.log").unlink(missing_ok=True)
+    return True
+
+
+# --- 변환 ---------------------------------------------------------------------
+
+
+@dataclass
+class Probe:
+    width: int
+    height: int
+    duration: float
+    has_audio: bool
+    fps: float
+
+
+def probe(path: Path) -> Probe:
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-print_format", "json", "-show_streams", "-show_format", str(path)],
+        capture_output=True, text=True, timeout=60,
+    )
+    if out.returncode != 0:
+        raise RuntimeError(f"ffprobe 실패: {out.stderr.strip()[-500:]}")
+    data = json.loads(out.stdout or "{}")
+    streams = data.get("streams") or []
+    v = next((s for s in streams if s.get("codec_type") == "video"
+              and not (s.get("disposition") or {}).get("attached_pic")), None)
+    if v is None:
+        raise RuntimeError("영상 트랙이 없습니다")
+    w, h = int(v.get("width") or 0), int(v.get("height") or 0)
+    # 폰 세로 영상: 회전 메타데이터가 있으면 ffmpeg 가 자동 회전하므로 가로·세로를 바꿔 계산
+    rot = 0
+    for sd in v.get("side_data_list") or []:
+        if "rotation" in sd:
+            rot = int(float(sd["rotation"]))
+    rot = int(float((v.get("tags") or {}).get("rotate", rot)))
+    if abs(rot) % 180 == 90:
+        w, h = h, w
+    num, _, den = str(v.get("avg_frame_rate") or "0/1").partition("/")
+    try:
+        fps = float(num) / float(den or 1)
+    except (ValueError, ZeroDivisionError):
+        fps = 0.0
+    duration = float((data.get("format") or {}).get("duration") or v.get("duration") or 0)
+    has_audio = any(s.get("codec_type") == "audio" for s in streams)
+    if w <= 0 or h <= 0:
+        raise RuntimeError("영상 크기를 알 수 없습니다")
+    return Probe(width=w, height=h, duration=duration, has_audio=has_audio, fps=fps)
+
+
+def _even(x: float) -> int:
+    return max(2, int(round(x / 2)) * 2)
+
+
+def renditions(p: Probe) -> list[dict]:
+    """원본 크기로 화질 단계를 정한다. 원본보다 키우지 않는다."""
+    short = min(p.width, p.height)
+    (hi, hi_kbps, hi_crf), (mid, mid_kbps, mid_crf) = _LADDER
+    if short >= hi * 0.92:  # 1000px 이상 → 1080p + 720p
+        out = [(min(short, hi), hi_kbps, hi_crf), (mid, mid_kbps, mid_crf)]
+    elif short >= mid * 0.97:  # 700px 이상 → 720p 하나
+        out = [(min(short, mid), mid_kbps, mid_crf)]
+    else:  # 작은 원본은 크기 그대로
+        out = [(short, *_LOW)]
+    res = []
+    for t, kbps, crf in out:
+        scale = t / short
+        res.append({
+            "width": _even(p.width * scale),
+            "height": _even(p.height * scale),
+            "maxrate": kbps,
+            "crf": crf,
+        })
+    return res
+
+
+def ffmpeg_argv(src: Path, outdir: Path, p: Probe, rends: list[dict], progress: Path | None = None) -> list[str]:
+    n = len(rends)
+    split = f"[0:v:0]split={n}" + "".join(f"[s{i}]" for i in range(n))
+    scales = ";".join(
+        f"[s{i}]scale={r['width']}:{r['height']}:flags=bicubic,format=yuv420p[v{i}]"
+        for i, r in enumerate(rends)
+    )
+    fps_cap = 60 if p.fps > 60 else None
+    argv = ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error"]
+    if progress:
+        argv += ["-progress", str(progress)]
+    argv += ["-i", str(src), "-filter_complex", f"{split};{scales}"]
+    for i in range(n):
+        argv += ["-map", f"[v{i}]"]
+        if p.has_audio:
+            argv += ["-map", "0:a:0"]
+    argv += ["-c:v", "libx264", "-preset", "veryfast", "-profile:v", "high"]
+    for i, r in enumerate(rends):
+        argv += [f"-crf:v:{i}", str(r["crf"]),
+                 f"-maxrate:v:{i}", f"{r['maxrate']}k",
+                 f"-bufsize:v:{i}", f"{r['maxrate'] * 2}k"]
+    if fps_cap:
+        argv += ["-r", str(fps_cap)]
+    # 4초마다 키프레임 → 모든 화질의 세그먼트 경계가 맞아 화질 전환이 매끄럽다
+    argv += ["-force_key_frames", "expr:gte(t,n_forced*4)", "-sc_threshold", "0"]
+    if p.has_audio:
+        argv += ["-c:a", "aac", "-b:a", "128k", "-ac", "2"]
+    vmap = " ".join(f"v:{i},a:{i}" if p.has_audio else f"v:{i}" for i in range(n))
+    argv += [
+        "-f", "hls", "-hls_time", "4", "-hls_playlist_type", "vod",
+        "-hls_flags", "independent_segments",
+        "-hls_segment_filename", str(outdir / "v%v" / "seg_%05d.ts"),
+        "-master_pl_name", "master.m3u8",
+        "-var_stream_map", vmap,
+        str(outdir / "v%v" / "index.m3u8"),
+    ]
+    return argv
+
+
+def render_player(meta: dict) -> str:
+    title = html.escape(meta.get("title") or "영상")
+    poster = "poster.jpg" if meta.get("poster") else ""
+    return f"""<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<title>{title}</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  html, body {{ margin: 0; background: #0b0b0c; color: #e8e8ea;
+    font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; }}
+  main {{ max-width: 1100px; margin: 0 auto; padding: 16px; }}
+  video {{ width: 100%; max-height: 80vh; background: #000; border-radius: 8px; display: block; }}
+  h1 {{ font-size: 1.15rem; font-weight: 600; margin: 14px 2px 4px; line-height: 1.4; }}
+  .err {{ color: #f19999; font-size: .9rem; margin-top: 10px; display: none; }}
+</style>
+</head>
+<body>
+<main>
+  <video id="v" controls playsinline preload="metadata" {f'poster="{poster}"' if poster else ""}></video>
+  <h1>{title}</h1>
+  <div class="err" id="err">영상을 불러오지 못했습니다. 잠시 뒤 새로고침해 주세요.</div>
+</main>
+<script src="../_player/hls.min.js"></script>
+<script>
+(function () {{
+  var v = document.getElementById("v"), src = "master.m3u8";
+  function fail() {{ document.getElementById("err").style.display = "block"; }}
+  if (window.Hls && Hls.isSupported()) {{
+    var hls = new Hls({{ capLevelToPlayerSize: true }});
+    hls.on(Hls.Events.ERROR, function (_, d) {{
+      if (!d.fatal) return;
+      if (d.type === Hls.ErrorTypes.NETWORK_ERROR) hls.startLoad();
+      else if (d.type === Hls.ErrorTypes.MEDIA_ERROR) hls.recoverMediaError();
+      else fail();
+    }});
+    hls.loadSource(src);
+    hls.attachMedia(v);
+  }} else if (v.canPlayType("application/vnd.apple.mpegurl")) {{
+    v.src = src;  // iOS Safari: 내장 HLS
+    v.addEventListener("error", fail);
+  }} else {{ fail(); }}
+}})();
+</script>
+</body>
+</html>
+"""
+
+
+def install_player(base: Path) -> None:
+    """public/_player/hls.min.js 를 저장소 사본과 맞춘다."""
+    dst = base / "public" / "_player" / "hls.min.js"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if HLS_JS.exists() and (not dst.exists() or dst.read_bytes() != HLS_JS.read_bytes()):
+        tmp = dst.with_suffix(".tmp")
+        shutil.copyfile(HLS_JS, tmp)
+        os.replace(tmp, dst)
+
+
+def _status_path(base: Path) -> Path:
+    return base / "work" / "status.json"
+
+
+def _read_status(base: Path) -> dict | None:
+    try:
+        st = json.loads(_status_path(base).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    prog = st.get("progress_file")
+    dur = st.get("duration") or 0
+    if prog and dur:
+        try:
+            text = Path(prog).read_text(encoding="utf-8", errors="replace")
+            ms = [int(m) for m in re.findall(r"out_time_us=(\d+)", text)]
+            if ms:
+                st["percent"] = round(min(99.9, ms[-1] / 1e6 / dur * 100), 1)
+        except OSError:
+            pass
+    st.pop("progress_file", None)
+    return st
+
+
+def ready_files(base: Path, now: float | None = None) -> list[Path]:
+    """inbox 에서 변환할 준비가 된 파일 (오래된 것부터)."""
+    now = now or time.time()
+    out = []
+    for f in (base / "inbox").iterdir():
+        if not f.is_file() or f.name.startswith(".") or f.name.endswith(".part"):
+            continue
+        try:
+            if now - f.stat().st_mtime < _STABLE_SECONDS:
+                continue  # 아직 복사 중일 수 있다
+        except OSError:
+            continue
+        out.append(f)
+    return sorted(out, key=lambda f: f.stat().st_mtime)
+
+
+def recover(base: Path) -> None:
+    """워커 재기동 시: 변환 도중 죽은 원본은 inbox 로 되돌리고 반쯤 만든 출력은 지운다."""
+    for f in (base / "work").iterdir():
+        if f.is_dir():
+            shutil.rmtree(f, ignore_errors=True)
+        elif f.name in ("status.json",) or f.name.endswith(".progress"):
+            f.unlink(missing_ok=True)
+        elif f.is_file():
+            os.replace(f, base / "inbox" / f.name)
+            log.warning("변환 중단된 파일 재대기: %s", f.name)
+
+
+def process(base: Path, src_in_inbox: Path) -> str:
+    """inbox 의 파일 하나를 변환·게시한다. 성공 시 키를 반환, 실패 시 failed/ 로 옮기고 예외."""
+    name = src_in_inbox.name
+    src = base / "work" / name
+    os.replace(src_in_inbox, src)
+    key = new_key()
+    out = base / "work" / f"{key}.out"
+    progress = base / "work" / f"{key}.progress"
+    try:
+        if src.suffix.lower() not in VIDEO_EXTS:
+            raise RuntimeError(f"지원하지 않는 확장자: {src.suffix}")
+        p = probe(src)
+        rends = renditions(p)
+        for i in range(len(rends)):
+            (out / f"v{i}").mkdir(parents=True, exist_ok=True)
+        _status_path(base).write_text(json.dumps({
+            "name": name, "key": key, "duration": p.duration, "started_at": _now(),
+            "renditions": [f"{r['width']}x{r['height']}" for r in rends],
+            "progress_file": str(progress),
+        }, ensure_ascii=False), encoding="utf-8")
+        log.info("변환 시작 %s → %s (%s)", name, key, [r["height"] for r in rends])
+        t0 = time.monotonic()
+        res = subprocess.run(ffmpeg_argv(src, out, p, rends, progress), capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"ffmpeg 실패 (exit {res.returncode}):\n{res.stderr[-3000:]}")
+        if not (out / "master.m3u8").exists():
+            raise RuntimeError("master.m3u8 이 만들어지지 않았습니다")
+
+        # 썸네일 — 10% 지점 (짧으면 0초)
+        at = max(0.0, min(p.duration * 0.1, max(p.duration - 0.5, 0)))
+        poster_ok = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-ss", f"{at:.2f}",
+             "-i", str(src), "-frames:v", "1", "-vf", "scale='min(1280,iw)':-2", "-q:v", "4",
+             str(out / "poster.jpg")],
+            capture_output=True, timeout=120,
+        ).returncode == 0
+
+        meta = {
+            "key": key,
+            "title": Path(name).stem[:_TITLE_MAX],
+            "original_name": name,
+            "created_at": _now(),
+            "duration": round(p.duration, 2),
+            "source": f"{p.width}x{p.height}",
+            "renditions": [f"{r['width']}x{r['height']}" for r in rends],
+            "poster": poster_ok,
+            "size": _dir_size(out),
+            "encode_seconds": round(time.monotonic() - t0, 1),
+        }
+        (out / "index.html").write_text(render_player(meta), encoding="utf-8")
+        write_meta(base, key, meta)
+        os.rename(out, base / "public" / key)  # 원자적 게시
+        os.replace(src, base / "originals" / f"{key}{src.suffix.lower()}")
+        log.info("게시 완료 %s → %s (%.0fs)", name, key, meta["encode_seconds"])
+        return key
+    except Exception as exc:
+        shutil.rmtree(out, ignore_errors=True)
+        if src.exists():
+            os.replace(src, base / "failed" / name)
+        (base / "failed" / f"{name}.log").write_text(f"{_now()}\n{exc}\n", encoding="utf-8")
+        log.error("변환 실패 %s: %s", name, str(exc)[:500])
+        raise
+    finally:
+        progress.unlink(missing_ok=True)
+        _status_path(base).unlink(missing_ok=True)
+
+
+def worker(base: Path, interval: float = 10.0, once: bool = False) -> None:
+    ensure_dirs(base)
+    install_player(base)
+    recover(base)
+    log.info("VOD 워커 시작: %s", base)
+    while True:
+        files = ready_files(base)
+        for f in files:
+            try:
+                process(base, f)
+            except Exception:
+                pass  # failed/ 로 옮겨졌다 — 다음 파일 계속
+        if once:
+            return
+        if not files:
+            time.sleep(interval)
+
+
+def main(argv: list[str]) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    base = root()
+    cmd = argv[1] if len(argv) > 1 else "help"
+    if cmd == "worker":
+        worker(base)
+    elif cmd == "list":
+        lib = list_library(base)
+        for v in lib["videos"]:
+            print(f"{v['key']}  {v.get('duration', 0) / 60:6.1f}분  {v['title']}  {v['url']}")
+        for q in lib["queue"]:
+            print(f"[{q['state']}] {q['name']} {q.get('percent', '')}")
+        for f in lib["failed"]:
+            print(f"[failed] {f['name']}")
+    elif cmd == "rename" and len(argv) >= 4:
+        print("ok" if rename(base, argv[2], " ".join(argv[3:])) else "not found")
+    elif cmd == "delete" and len(argv) == 3:
+        print("ok" if delete(base, argv[2]) else "not found")
+    else:
+        print("사용법: python -m src.vod {worker|list|rename <키> <제목>|delete <키>}")
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

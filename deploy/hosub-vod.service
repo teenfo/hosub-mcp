@@ -1,0 +1,29 @@
+# /etc/systemd/system/hosub-vod.service
+# 영상 VOD 변환 워커 (src/vod.py). inbox/ 의 원본을 HLS 로 변환해 public/ 에 게시한다.
+# 설치: docs/VOD.md
+[Unit]
+Description=Hosub VOD transcoder (inbox -> HLS)
+After=network.target local-fs.target
+# 저장소가 외장 디스크면 마운트를 기다린다 (없으면 무시)
+RequiresMountsFor=/data
+
+[Service]
+Type=simple
+User=hosub
+Group=hosub
+WorkingDirectory=/opt/hosub-mcp
+EnvironmentFile=-/opt/hosub-mcp/.env
+ExecStart=/opt/hosub-mcp/.venv/bin/python -m src.vod worker
+Restart=on-failure
+RestartSec=10
+
+# ⚠️ 변환은 CPU 를 수십 분 꽉 쓴다. 트레이딩 장중 매매·MCP 응답이 먼저다.
+#    CPU·디스크 모두 양보하게 둔다 — 바쁠 때는 변환이 느려질 뿐 멈추지 않는다.
+Nice=15
+CPUWeight=20
+IOSchedulingClass=idle
+# 최악의 경우에도 8코어 중 6코어까지만
+CPUQuota=600%
+
+[Install]
+WantedBy=multi-user.target

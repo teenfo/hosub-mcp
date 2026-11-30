@@ -59,6 +59,7 @@ hosub.duckdns.org {
 	#
 	# 위치: '@dash path / /login ...' 줄보다 앞. handle_path /llm/* 를 @dash 앞에 두는
 	#       것과 같은 관례다. 맨 끝의 catch-all handle(:8700)보다는 반드시 앞에 있어야 한다.
+	#      → /etc/caddy/Caddyfile 을 바꿨으면 반드시 이 파일에도 반영할 것(서버·저장소 드리프트 방지).
 	#
 	# ⚠️ handle_path 가 아니라 handle 을 쓴다. 프리픽스를 벗기지 않고 그대로 넘겨야
 	#    앱이 만드는 절대 URL(issuer·redirect·Set-Cookie Path)이 공개 주소와 일치한다.
@@ -142,6 +143,30 @@ hosub.duckdns.org {
 		header @dl Content-Disposition "attachment"
 		header X-Content-Type-Options nosniff
 		header X-Robots-Tag "noindex, nofollow"
+		file_server
+	}
+
+	# 영상 VOD (2026-11-15, src/vod.py · docs/VOD.md).
+	#
+	# /data/vod/public/<키>/ 를 https://hosub.duckdns.org/v/<키>/ 로 낸다. 키는 영상마다
+	# 추측할 수 없는 96비트 무작위 값이고 폴더 목록은 내지 않는다(browse 없음) —
+	# 링크를 받은 사람만 본다. 로그인 없음. 업로드·삭제는 대시보드(/api/vod*, 세션) 쪽이다.
+	# 세그먼트(.ts)는 내용이 바뀌지 않으므로 오래 캐시, 재생목록·플레이어는 짧게.
+	# MIME 을 명시한다 — 시스템 mime.types 에 따라 .ts 가 TypeScript 로 잡힐 수 있다.
+	# ⚠️ @dash 보다 위에 있어야 한다.
+	handle_path /v/* {
+		root * /data/vod/public
+		@seg path *.ts
+		header @seg Content-Type "video/mp2t"
+		header @seg Cache-Control "public, max-age=604800, immutable"
+		@m3u8 path *.m3u8
+		header @m3u8 Content-Type "application/vnd.apple.mpegurl"
+		header @m3u8 Cache-Control "public, max-age=300"
+		@page path */ *.html *.jpg
+		header @page Cache-Control "public, max-age=300"
+		header X-Content-Type-Options nosniff
+		header X-Robots-Tag "noindex, nofollow"
+		header Referrer-Policy no-referrer
 		file_server
 	}
 
