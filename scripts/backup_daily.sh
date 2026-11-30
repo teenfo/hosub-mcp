@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # 일일 백업 — 모든 운영 데이터를 /backup 에 남긴다 (매일 04:30 KST, systemd 타이머).
 #
-# 대상: TNM Postgres(pg_dump) · 트레이딩 SQLite · MCP 감사/OAuth · 게이트웨이 잡 ·
-#       설정(.env 제외) . 보관 14일.
+# 대상: TNM Postgres(pg_dump — tnm-postgres 컨테이너가 떠 있을 때) · 트레이딩 SQLite
+#       (trading 서비스가 돌 때) · MCP 감사/OAuth · 게이트웨이 잡 · 설정(.env 제외).
+#       보관 14일. 멈춘 서비스의 최종본은 /backup/archive 에 둔다(자동 삭제 대상 아님).
 # SQLite 는 .backup 명령(온라인 백업)으로 뜬다 — 서비스 정지 불필요.
 set -uo pipefail
 
@@ -41,8 +42,17 @@ backup_sqlite() {   # $1=원본 경로, $2=대상 파일명
   fi
 }
 
-backup_sqlite /data/trading/trading.db      trading.db
-backup_sqlite /data/trading/market.db       market.db
+# 트레이딩 DB 는 서비스가 돌 때만 뜬다. 2026-11-30 운영 중지 뒤로는 데이터가 바뀌지 않는데
+# market.db(압축 0.75GB)를 매일 새로 복사해 같은 사본이 14일 치씩 쌓였다(TNM 덤프와 합쳐
+# /backup 57GB 의 89%). 최종본은 /backup/archive/20261130-trading-final 에 한 부 있다.
+# 재개하면(systemctl enable --now trading) 다음 날부터 저절로 다시 뜬다. TNM 덤프는
+# 위에서 tnm-postgres 컨테이너가 떠 있을 때만 뜬다 — 같은 원리.
+if systemctl is-active --quiet trading; then
+  backup_sqlite /data/trading/trading.db      trading.db
+  backup_sqlite /data/trading/market.db       market.db
+else
+  log "trading 정지 — 트레이딩 DB 건너뜀(최종본: /backup/archive/20261130-trading-final)"
+fi
 backup_sqlite /opt/hosub-mcp/data/audit.db  mcp_audit.db
 backup_sqlite /opt/hosub-mcp/data/oauth.db  mcp_oauth.db
 backup_sqlite /data/llm-gateway/llmgw.db    llmgw.db
