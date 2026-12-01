@@ -11,7 +11,9 @@
     work/       변환 중인 원본과 출력(<키>.out/). 워커가 죽으면 재기동 시 inbox/ 로 되돌린다.
     public/     공개 디렉터리 — Caddy 가 이곳만 낸다. <키>/ 와 _player/(hls.js).
     meta/       <키>.json — 제목·원본 이름·길이 등. **공개되지 않는다.**
-    originals/  원본 보관(<키>.<확장자>). 화질 설정을 바꿔 재변환할 때 쓴다.
+    originals/  원본 보관(<키>.<확장자>) — **보관소(HOSUB_VOD_ARCHIVE)를 못 쓸 때만**.
+                원본은 외장하드 한 곳에만 둔다: 보관소가 있으면 거기로 옮기고, 외장하드에서
+                가져온 영상(.source 표시)이면 사본을 지운다. 같은 영상이 두 벌 남지 않게.
     failed/     변환 실패한 원본 + <이름>.log
 
 보안:
@@ -35,9 +37,12 @@ import shutil
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+from . import vod_subs
+from .vod_subs import SUB_EXTS
 
 log = logging.getLogger("hosub.vod")
 
@@ -79,11 +84,12 @@ def valid_key(key: str) -> bool:
     return bool(_KEY_RE.match(key or ""))
 
 
-def safe_filename(name: str) -> str | None:
-    """업로드 파일 이름 정리. 경로 성분 제거, 확장자가 영상이 아니면 None."""
+def safe_filename(name: str, *, allow_subs: bool = False) -> str | None:
+    """업로드 파일 이름 정리. 경로 성분 제거, 영상(allow_subs 면 자막 포함)이 아니면 None."""
     name = os.path.basename((name or "").replace("\\", "/")).strip()
     name = re.sub(r"[\x00-\x1f/]", "", name).lstrip(".")
-    if not name or Path(name).suffix.lower() not in VIDEO_EXTS:
+    allowed = VIDEO_EXTS | SUB_EXTS if allow_subs else VIDEO_EXTS
+    if not name or Path(name).suffix.lower() not in allowed:
         return None
     return name[:180]
 
@@ -137,7 +143,7 @@ def list_library(base: Path) -> dict:
 
     queue = []
     for f in sorted((base / "inbox").iterdir()) if (base / "inbox").is_dir() else []:
-        if f.is_file() and not f.name.startswith(".") and not f.name.endswith(".part"):
+        if f.is_file() and not f.name.startswith(".") and f.suffix.lower() in VIDEO_EXTS:
             queue.append({"name": f.name, "size": f.stat().st_size, "state": "queued"})
     status = _read_status(base)
     if status:
@@ -225,6 +231,8 @@ class Probe:
     duration: float
     has_audio: bool
     fps: float
+    # 컨테이너 안 텍스트 자막: (스트림 index, 언어)
+    subs: list = field(default_factory=list)
 
 
 def probe(path: Path) -> Probe:
@@ -256,9 +264,14 @@ def probe(path: Path) -> Probe:
         fps = 0.0
     duration = float((data.get("format") or {}).get("duration") or v.get("duration") or 0)
     has_audio = any(s.get("codec_type") == "audio" for s in streams)
+    subs = [
+        (int(s["index"]), vod_subs.norm_lang((s.get("tags") or {}).get("language")))
+        for s in streams
+        if s.get("codec_type") == "subtitle" and s.get("codec_name") in vod_subs.TEXT_SUB_CODECS
+    ]
     if w <= 0 or h <= 0:
         raise RuntimeError("영상 크기를 알 수 없습니다")
-    return Probe(width=w, height=h, duration=duration, has_audio=has_audio, fps=fps)
+    return Probe(width=w, height=h, duration=duration, has_audio=has_audio, fps=fps, subs=subs)
 
 
 def _even(x: float) -> int:
@@ -388,6 +401,7 @@ def render_player(meta: dict) -> str:
     font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; }}
   main {{ max-width: 1100px; margin: 0 auto; padding: 16px; }}
   video {{ width: 100%; max-height: 80vh; background: #000; border-radius: 8px; display: block; }}
+  video::cue {{ font-size: 1.05em; background: rgba(0,0,0,.6); }}
   h1 {{ font-size: 1.15rem; font-weight: 600; margin: 14px 2px 4px; line-height: 1.4; }}
   .err {{ color: #f19999; font-size: .9rem; margin-top: 10px; display: none; }}
 </style>
@@ -411,11 +425,29 @@ def render_player(meta: dict) -> str:
       else if (d.type === Hls.ErrorTypes.MEDIA_ERROR) hls.recoverMediaError();
       else fail();
     }});
+    hls.on(Hls.Events.MANIFEST_PARSED, function () {{
+      // 자막이 있으면 기본(한국어) 트랙을 켠다
+      var t = hls.subtitleTracks || [];
+      if (t.length) {{
+        var i = t.findIndex(function (x) {{ return x.default; }});
+        hls.subtitleTrack = i >= 0 ? i : 0;
+        hls.subtitleDisplay = true;
+      }}
+    }});
     hls.loadSource(src);
     hls.attachMedia(v);
   }} else if (v.canPlayType("application/vnd.apple.mpegurl")) {{
     v.src = src;  // iOS Safari: 내장 HLS
     v.addEventListener("error", fail);
+    // 내장 플레이어는 자막을 기본으로 숨긴다 — 첫 자막 트랙(한국어)을 켠다
+    var shown = false;
+    v.textTracks.addEventListener("addtrack", function () {{
+      if (shown) return;
+      for (var k = 0; k < v.textTracks.length; k++) {{
+        var tt = v.textTracks[k];
+        if (tt.kind === "subtitles" || tt.kind === "captions") {{ tt.mode = "showing"; shown = true; break; }}
+      }}
+    }});
   }} else {{ fail(); }}
 }})();
 </script>
@@ -481,8 +513,8 @@ def ready_files(base: Path, now: float | None = None) -> list[Path]:
     now = now or time.time()
     out = []
     for f in (base / "inbox").iterdir():
-        if not f.is_file() or f.name.startswith(".") or f.name.endswith(".part"):
-            continue
+        if not f.is_file() or f.name.startswith(".") or f.suffix.lower() not in VIDEO_EXTS:
+            continue  # 자막 파일은 짝이 되는 영상과 함께 처리된다
         try:
             if now - f.stat().st_mtime < _STABLE_SECONDS:
                 continue  # 아직 복사 중일 수 있다
@@ -504,9 +536,147 @@ def recover(base: Path) -> None:
             log.warning("변환 중단된 파일 재대기: %s", f.name)
 
 
+# --- 자막 · 원본 보관 -------------------------------------------------------------
+
+
+def _sidecars(inbox: Path, video_name: str) -> list[tuple[Path, str | None]]:
+    """영상과 이름이 같은 자막 파일: '제목.smi', '제목.srt', '제목.en.srt' …"""
+    stem = Path(video_name).stem
+    out = []
+    for f in inbox.iterdir():
+        if not f.is_file() or f.suffix.lower() not in SUB_EXTS:
+            continue
+        base = f.name[: -len(f.suffix)]
+        if base == stem:
+            out.append((f, None))
+        elif base.startswith(stem + ".") and vod_subs.norm_lang(base[len(stem) + 1:]):
+            out.append((f, vod_subs.norm_lang(base[len(stem) + 1:])))
+    return out
+
+
+def _load_tracks(files: list[tuple[Path, str | None]]) -> dict[str, list]:
+    tracks: dict[str, list] = {}
+    for f, lang in files:
+        try:
+            for lg, cues in vod_subs.load_file(f, lang).items():
+                tracks.setdefault(lg, cues)  # 먼저 온 것 우선
+        except Exception as exc:  # 자막 하나가 깨져도 영상 게시는 막지 않는다
+            log.warning("자막 읽기 실패 %s: %s", f.name, exc)
+    return tracks
+
+
+def add_subtitles(base: Path, key: str, path: Path, lang: str | None = None) -> list[str]:
+    """이미 게시된 영상에 자막 파일을 붙인다. 붙은 언어 목록을 반환(없으면 [])."""
+    meta = read_meta(base, key) if valid_key(key) else None
+    pub = base / "public" / key
+    if meta is None or not pub.is_dir():
+        raise LookupError("영상을 찾을 수 없습니다")
+    tracks = vod_subs.load_file(Path(path), vod_subs.norm_lang(lang) if lang else None)
+    added = vod_subs.attach(pub, meta, tracks)
+    if added:
+        write_meta(base, key, meta)
+        (pub / "index.html").write_text(render_player(meta), encoding="utf-8")
+    return added
+
+
+def archive_root() -> Path | None:
+    p = os.environ.get("HOSUB_VOD_ARCHIVE", "").strip()
+    return Path(p) if p else None
+
+
+def _run_priv(argv: list[str]) -> subprocess.CompletedProcess:
+    """보관소(외장하드)는 choho 전용 마운트(umask 077)라 hosub 가 직접 못 쓴다.
+    먼저 그냥 해 보고, 막히면 sudo -n 으로 다시 한다(hosub 는 NOPASSWD sudo)."""
+    res = subprocess.run(argv, capture_output=True, text=True, timeout=1800)
+    if res.returncode != 0 and os.geteuid() != 0 and shutil.which("sudo"):
+        res = subprocess.run(["sudo", "-n", *argv], capture_output=True, text=True, timeout=1800)
+    return res
+
+
+def _priv_ok(argv: list[str]) -> bool:
+    return _run_priv(argv).returncode == 0
+
+
+def archive_available(adir: Path | None) -> bool:
+    if adir is None:
+        return False
+    parent = adir.parent
+    return _priv_ok(["test", "-d", str(parent)]) and _priv_ok(["mkdir", "-p", str(adir)])
+
+
+def _safe_title(title: str) -> str:
+    t = re.sub(r'[\\/:*?"<>|\x00-\x1f]', " ", title or "").strip(" .")
+    return re.sub(r"\s+", " ", t)[:150] or "영상"
+
+
+def store_file(src: Path, dest_dir: Path, name: str) -> Path:
+    """dest_dir/name 으로 복사(겹치면 ' (2)'), 크기를 맞춰 본 뒤 src 를 지운다."""
+    stem, ext = os.path.splitext(name)
+    dest = dest_dir / name
+    n = 2
+    while _priv_ok(["test", "-e", str(dest)]):
+        dest = dest_dir / f"{stem} ({n}){ext}"
+        n += 1
+    res = _run_priv(["cp", "--no-preserve=all", "--", str(src), str(dest)])
+    if res.returncode != 0:
+        raise OSError(f"보관소 복사 실패: {res.stderr.strip()[-300:]}")
+    size = _run_priv(["stat", "-c", "%s", str(dest)]).stdout.strip()
+    if size != str(src.stat().st_size):
+        _run_priv(["rm", "-f", "--", str(dest)])
+        raise OSError(f"보관소 복사본 크기 불일치: {dest}")
+    src.unlink()
+    return dest
+
+
+def _sub_suffix(path: Path, lang: str | None) -> str:
+    return (f".{lang}" if lang and lang != "ko" else "") + path.suffix.lower()
+
+
+def settle_original(base: Path, key: str, meta: dict, src: Path,
+                    sidecars: list[tuple[Path, str | None]], source_path: str | None) -> None:
+    """게시 뒤 원본 처리 — 같은 영상이 두 벌 남지 않게.
+
+    1) 외장하드에서 가져온 영상(source_path): 원본이 이미 거기 있으니 사본을 지운다
+    2) 보관소(HOSUB_VOD_ARCHIVE)를 쓸 수 있으면 '제목.확장자' 로 옮긴다(자막은 '제목.smi' 등)
+    3) 둘 다 아니면 originals/ 에 둔다(예전 방식)
+    """
+    if source_path:
+        meta["source_path"] = source_path
+        src.unlink(missing_ok=True)
+        for f, _ in sidecars:
+            f.unlink(missing_ok=True)
+        return
+    adir = archive_root()
+    try:
+        if archive_available(adir):
+            title = _safe_title(meta.get("title") or Path(src.name).stem)
+            dest = store_file(src, adir, title + src.suffix.lower())
+            meta["archived_path"] = str(dest)
+            for f, lang in sidecars:
+                try:
+                    store_file(f, adir, Path(dest.name).stem + _sub_suffix(f, lang))
+                except OSError as exc:
+                    log.warning("자막 보관 실패 %s: %s", f.name, exc)
+            return
+    except OSError as exc:
+        log.warning("보관소로 옮기지 못함(originals 에 둠): %s", exc)
+    os.replace(src, base / "originals" / f"{key}{src.suffix.lower()}")
+    for f, lang in sidecars:
+        if f.exists():
+            os.replace(f, base / "originals" / f"{key}{_sub_suffix(f, lang)}")
+
+
+def _marker(base: Path, name: str) -> Path:
+    """외장하드에서 가져온 영상 표시: inbox/.<이름>.source 에 원래 경로."""
+    return base / "inbox" / f".{name}.source"
+
+
 def process(base: Path, src_in_inbox: Path) -> str:
     """inbox 의 파일 하나를 변환·게시한다. 성공 시 키를 반환, 실패 시 failed/ 로 옮기고 예외."""
     name = src_in_inbox.name
+    sidecars = _sidecars(base / "inbox", name)
+    marker = _marker(base, name)
+    source_path = marker.read_text(encoding="utf-8").strip() if marker.exists() else None
     src = base / "work" / name
     os.replace(src_in_inbox, src)
     key = new_key()
@@ -553,11 +723,28 @@ def process(base: Path, src_in_inbox: Path) -> str:
             "size": _dir_size(out),
             "encode_seconds": round(time.monotonic() - t0, 1),
         }
+        # 자막: 같은 이름의 자막 파일이 먼저, 없는 언어는 컨테이너 안 자막으로
+        tracks = _load_tracks(sidecars)
+        if p.subs:
+            for lg, cues in vod_subs.extract_embedded(src, p.subs).items():
+                tracks.setdefault(lg, cues)
+        if tracks:
+            vod_subs.attach(out, meta, tracks)
+            log.info("자막 %s", meta.get("subtitles"))
+
         (out / "index.html").write_text(render_player(meta), encoding="utf-8")
         write_meta(base, key, meta)
         os.rename(out, base / "public" / key)  # 원자적 게시
-        os.replace(src, base / "originals" / f"{key}{src.suffix.lower()}")
         log.info("게시 완료 %s → %s (%.0fs)", name, key, meta["encode_seconds"])
+        # 여기부터는 게시가 끝난 뒤라 실패해도 영상은 살아 있다
+        try:
+            settle_original(base, key, meta, src, sidecars, source_path)
+        except Exception as exc:
+            log.error("원본 처리 실패(영상은 게시됨) %s: %s", name, exc)
+        finally:
+            marker.unlink(missing_ok=True)
+            meta["size"] = _dir_size(base / "public" / key)
+            write_meta(base, key, meta)
         return key
     except Exception as exc:
         shutil.rmtree(out, ignore_errors=True)
@@ -592,6 +779,84 @@ def worker(base: Path, interval: float = 10.0, once: bool = False) -> None:
             time.sleep(interval)
 
 
+def import_source(base: Path, path: str) -> Path:
+    """외장하드 등 다른 곳의 영상을 원본은 그대로 두고 변환 대기열에 넣는다.
+
+    사본을 inbox 로 복사하고 원래 경로를 .source 표시로 남긴다 → 변환이 끝나면 사본을
+    지운다(원본은 그 자리에 하나만). 같은 이름의 자막 파일도 함께 가져온다.
+    root 로 실행하면 파일 주인을 inbox 주인(hosub)에 맞춘다.
+    """
+    srcp = Path(path)
+    if srcp.suffix.lower() not in VIDEO_EXTS or not srcp.is_file():
+        raise ValueError(f"영상 파일이 아닙니다: {path}")
+    ensure_dirs(base)
+    inbox = base / "inbox"
+    st = inbox.stat()
+    old = time.time() - _STABLE_SECONDS * 4  # 바로 변환 대상이 되게
+    files = [srcp] + [f for f in srcp.parent.iterdir()
+                      if f.is_file() and f.suffix.lower() in SUB_EXTS
+                      and (f.stem == srcp.stem or f.stem.startswith(srcp.stem + "."))]
+    for f in files[1:] + files[:1]:  # 자막 먼저, 영상은 마지막(워커가 영상을 집을 때 자막이 있어야)
+        dest = inbox / f.name
+        tmp = inbox / f".import-{secrets.token_hex(4)}.part"
+        shutil.copyfile(f, tmp)
+        if os.geteuid() == 0:
+            os.chown(tmp, st.st_uid, st.st_gid)
+        if f is srcp:
+            m = _marker(base, f.name)
+            m.write_text(str(srcp), encoding="utf-8")
+            if os.geteuid() == 0:
+                os.chown(m, st.st_uid, st.st_gid)
+        os.utime(tmp, (old, old))
+        os.replace(tmp, dest)
+    return inbox / srcp.name
+
+
+def _sha256(path: Path) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def link_source(base: Path, key: str, path: str) -> bool:
+    """이미 게시된 영상의 서버 원본이 path 와 내용(sha256)까지 같으면 서버 사본을 지운다."""
+    meta = read_meta(base, key) if valid_key(key) else None
+    locals_ = [f for f in (base / "originals").glob(f"{key}.*") if f.suffix.lower() in VIDEO_EXTS]
+    if meta is None or len(locals_) != 1 or not Path(path).is_file():
+        return False
+    if _sha256(locals_[0]) != _sha256(Path(path)):
+        return False
+    locals_[0].unlink()
+    meta["source_path"] = str(path)
+    write_meta(base, key, meta)
+    return True
+
+
+def archive_existing(base: Path, key: str, dest_dir: str | None = None, name: str | None = None) -> Path | None:
+    """이미 게시된 영상의 서버 원본(+자막)을 보관소로 옮긴다."""
+    meta = read_meta(base, key) if valid_key(key) else None
+    adir = Path(dest_dir) if dest_dir else archive_root()
+    if meta is None or not archive_available(adir):
+        return None
+    files = sorted((base / "originals").glob(f"{key}.*"))
+    video = next((f for f in files if f.suffix.lower() in VIDEO_EXTS), None)
+    if video is None:
+        return None
+    title = _safe_title(name or meta.get("title") or key)
+    dest = store_file(video, adir, title + video.suffix.lower())
+    for f in files:
+        if f is not video and f.suffix.lower() in SUB_EXTS:
+            lang = vod_subs.lang_from_filename(f)
+            store_file(f, adir, Path(dest.name).stem + _sub_suffix(f, lang))
+    meta["archived_path"] = str(dest)
+    write_meta(base, key, meta)
+    return dest
+
+
 def main(argv: list[str]) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     base = root()
@@ -608,12 +873,20 @@ def main(argv: list[str]) -> int:
             print(f"[failed] {f['name']}")
     elif cmd == "rename" and len(argv) >= 4:
         print("ok" if rename(base, argv[2], " ".join(argv[3:])) else "not found")
+    elif cmd == "subs" and len(argv) in (4, 5):
+        print("붙은 자막:", add_subtitles(base, argv[2], Path(argv[3]), argv[4] if len(argv) == 5 else None))
+    elif cmd == "import" and len(argv) == 3:
+        print("대기열:", import_source(base, argv[2]))
+    elif cmd == "link-source" and len(argv) == 4:
+        print("ok" if link_source(base, argv[2], argv[3]) else "다름 또는 없음 — 지우지 않음")
+    elif cmd == "archive" and len(argv) in (3, 4, 5):
+        print("보관:", archive_existing(base, argv[2], *(argv[3:5])))
     elif cmd == "refresh":
         print(f"갱신 {refresh_players(base)}개")
     elif cmd == "delete" and len(argv) == 3:
         print("ok" if delete(base, argv[2]) else "not found")
     else:
-        print("사용법: python -m src.vod {worker|list|refresh|rename <키> <제목>|delete <키>}")
+        print("사용법: python -m src.vod {worker|list|refresh|rename <키> <제목>|delete <키>|subs <키> <자막파일> [언어]|import <영상경로>|link-source <키> <원본경로>|archive <키> [폴더] [이름]}")
         return 2
     return 0
 

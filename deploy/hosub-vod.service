@@ -13,6 +13,10 @@ User=hosub
 Group=hosub
 WorkingDirectory=/opt/hosub-mcp
 EnvironmentFile=-/opt/hosub-mcp/.env
+# 원본 보관소 — 변환이 끝난 원본을 '제목.확장자' 로 옮긴다(서버에 두 벌 남기지 않음).
+# 외장하드가 빠져 있으면 /data/vod/originals 에 둔다. 외장하드에서 가져온 영상
+# (python -m src.vod import <경로>)은 원본이 이미 거기 있으므로 사본만 지운다.
+Environment="HOSUB_VOD_ARCHIVE=/mnt/hdd/10_재생목록 원본"
 ExecStart=/opt/hosub-mcp/.venv/bin/python -m src.vod worker
 Restart=on-failure
 RestartSec=10
