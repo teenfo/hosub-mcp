@@ -87,6 +87,32 @@ def test_player_escapes_title():
     assert "../_player/hls.min.js" in html
 
 
+def test_player_has_share_preview_tags(base):
+    meta = {"key": "AAAAAAAAAAAAAAAA", "title": '오로라 "헌터" <b>', "poster": True,
+            "duration": 2906.4, "source": "1280x720"}
+    page = vod.render_player(meta)
+    url = "https://example.test/v/AAAAAAAAAAAAAAAA/"
+    assert f'<meta property="og:image" content="{url}poster.jpg">' in page
+    assert f'<meta property="og:url" content="{url}">' in page
+    assert '<meta property="og:image:width" content="1280">' in page
+    assert '<meta property="og:image:height" content="720">' in page
+    assert 'og:title" content="오로라 &quot;헌터&quot; &lt;b&gt;"' in page
+    assert "재생 시간 48:26" in page
+    assert 'twitter:card" content="summary_large_image"' in page
+    # 썸네일이 없으면 이미지 태그를 내지 않는다(깨진 미리보기 방지)
+    assert "og:image" not in vod.render_player({**meta, "poster": False})
+
+
+def test_refresh_players_rewrites_old_pages(base):
+    key = "BBBBBBBBBBBBBBBB"
+    (base / "public" / key).mkdir()
+    (base / "public" / key / "index.html").write_text("old")
+    vod.write_meta(base, key, {"key": key, "title": "t", "poster": True, "duration": 5, "source": "640x360"})
+    assert vod.refresh_players(base) == 1
+    assert "og:image" in (base / "public" / key / "index.html").read_text()
+    assert vod.refresh_players(base) == 0  # 이미 최신이면 건드리지 않는다
+
+
 def test_ready_files_skips_partial_and_fresh(base):
     inbox = base / "inbox"
     (inbox / ".up-1-a.mp4.part").write_bytes(b"x")
