@@ -3,6 +3,8 @@
 // API: src/dashboard.py 의 /api/vod*, 변환 워커: src/vod.py (hosub-vod.service)
 import { fetchJSON, el, badge, bar } from "../app.js";
 
+const LANG = { ko: "한국어", en: "영어", ja: "일본어", zh: "중국어" };
+
 function fmtBytes(n) {
   if (!n && n !== 0) return "";
   const u = ["B", "KB", "MB", "GB", "TB"];
@@ -69,12 +71,13 @@ export default {
     const upCard = el("div", { class: "card shadow-sm h-100" });
     upCard.appendChild(el("div", { class: "card-header", html: '<i class="bi bi-cloud-arrow-up"></i> 영상 올리기' }));
     const upBody = el("div", { class: "card-body" });
-    const input = el("input", { type: "file", class: "form-control", accept: "video/*,.mkv,.mts,.m2ts", multiple: "" });
+    const input = el("input", { type: "file", class: "form-control", accept: "video/*,.mkv,.mts,.m2ts,.smi,.srt,.vtt,.ass", multiple: "" });
     const upList = el("div", { class: "mt-3 d-flex flex-column gap-2" });
     upBody.append(
       input,
       el("div", { class: "form-text" },
-        "올리면 자동으로 변환(1080p·720p)된 뒤 아래 목록에 공유 링크가 생깁니다. 변환은 영상 길이의 절반~2/3 정도 걸립니다."),
+        "올리면 자동으로 변환(1080p·720p)된 뒤 위 목록에 공유 링크가 생깁니다. "
+        + "자막(.smi·.srt)은 영상과 같은 이름으로 함께 고르면 자동으로 붙습니다(언어가 여럿이면 '제목.en.srt')."),
       upList,
     );
     upCard.appendChild(upBody);
@@ -167,6 +170,22 @@ export default {
           const r = await send("POST", `/api/vod/${v.key}/title`, { title: t });
           if (!r.ok) alert(r.error || "실패"); load(true);
         };
+        const subInput = el("input", { type: "file", accept: ".smi,.sami,.srt,.vtt,.ass,.ssa", style: "display:none" });
+        const subBtn = el("button", { class: "btn btn-sm btn-outline-secondary", html: '<i class="bi bi-badge-cc"></i> 자막 추가' });
+        subBtn.onclick = () => subInput.click();
+        subInput.onchange = async () => {
+          const f = subInput.files[0];
+          subInput.value = "";
+          if (!f) return;
+          subBtn.disabled = true;
+          const res = await fetch(`/api/vod/${v.key}/subtitles?name=${encodeURIComponent(f.name)}`, {
+            method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: f,
+          });
+          const r = await res.json().catch(() => ({ ok: false, error: "HTTP " + res.status }));
+          subBtn.disabled = false;
+          if (!r.ok) alert(r.error || "자막을 붙이지 못했습니다.");
+          load(true);
+        };
         const delBtn = el("button", { class: "btn btn-sm btn-outline-danger", html: '<i class="bi bi-trash"></i> 삭제' });
         delBtn.onclick = async () => {
           if (!confirm(`'${v.title}' 을 삭제할까요?\n공유한 링크도 바로 열리지 않게 됩니다. 되돌릴 수 없습니다.`)) return;
@@ -179,9 +198,10 @@ export default {
             el("div", { class: "fw-medium" }, v.title),
             el("div", { class: "small text-secondary mt-1" },
               `${fmtDur(v.duration)} · ${(v.renditions || []).map((r) => r.split("x")[1] + "p").join("/")}`
+              + ((v.subtitles || []).length ? ` · 자막 ${v.subtitles.map((l) => LANG[l] || l).join("·")}` : "")
               + ` · ${fmtBytes(v.size)} · ${(v.created_at || "").slice(0, 16).replace("T", " ")}`),
             el("div", { class: "mono small text-secondary text-truncate mt-1" }, v.url),
-            el("div", { class: "d-flex gap-1 flex-wrap mt-2" }, [copyBtn, openBtn, renBtn, delBtn]),
+            el("div", { class: "d-flex gap-1 flex-wrap mt-2" }, [copyBtn, openBtn, renBtn, subBtn, subInput, delBtn]),
           ]),
         ]));
       }
@@ -198,12 +218,14 @@ export default {
       }
       renderQueue(res);
       // 목록은 바뀌었을 때만 다시 그린다(썸네일 깜빡임 방지)
-      const sig = JSON.stringify(res.videos.map((v) => [v.key, v.title]));
+      const sig = JSON.stringify(res.videos.map((v) => [v.key, v.title, v.subtitles]));
       if (force || sig !== lastLibSig) { lastLibSig = sig; renderLibrary(res.videos); }
     };
 
+    const SUB_RE = /\.(smi|sami|srt|vtt|ass|ssa)$/i;
     input.onchange = async () => {
-      const files = [...input.files];
+      // 자막을 먼저 올린다 — 워커가 영상을 집을 때 짝 자막이 이미 있어야 한다
+      const files = [...input.files].sort((a, b) => SUB_RE.test(b.name) - SUB_RE.test(a.name));
       input.value = "";
       for (const file of files) {
         const label = el("div", { class: "d-flex justify-content-between small" }, [

@@ -736,9 +736,10 @@ def build_routes(ctx: AppContext, password: str) -> list[Route]:
         if (d := _require_auth_json(request)):
             return d
         base = vod.root()
-        name = vod.safe_filename(request.query_params.get("name", ""))
+        # 자막(.smi·.srt 등)도 받는다 — 같은 이름의 영상이 변환될 때 함께 붙는다
+        name = vod.safe_filename(request.query_params.get("name", ""), allow_subs=True)
         if name is None:
-            return JSONResponse({"ok": False, "error": "영상 파일(mp4·mov·mkv 등)만 올릴 수 있습니다."}, status_code=400)
+            return JSONResponse({"ok": False, "error": "영상(mp4·mov·mkv 등)이나 자막(smi·srt·vtt·ass) 파일만 올릴 수 있습니다."}, status_code=400)
         try:
             length = int(request.headers.get("content-length") or 0)
         except ValueError:
@@ -790,6 +791,37 @@ def build_routes(ctx: AppContext, password: str) -> list[Route]:
         if meta is None:
             return JSONResponse({"ok": False, "error": "영상을 찾을 수 없습니다."}, status_code=404)
         return JSONResponse({"ok": True, "title": meta["title"]})
+
+    _VOD_SUB_MAX = 10 * 1024**2
+
+    async def api_vod_subtitles(request):
+        """게시된 영상에 자막 붙이기. 본문 = 자막 파일 바이트, ?name=<파일명>[&lang=ko|en…]."""
+        if (d := _require_auth_json(request)):
+            return d
+        base = vod.root()
+        key = request.path_params["key"]
+        name = vod.safe_filename(request.query_params.get("name", ""), allow_subs=True)
+        if name is None or os.path.splitext(name)[1].lower() not in vod.SUB_EXTS:
+            return JSONResponse({"ok": False, "error": "자막 파일(smi·srt·vtt·ass)만 붙일 수 있습니다."}, status_code=400)
+        body = b""
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > _VOD_SUB_MAX:
+                return JSONResponse({"ok": False, "error": "자막 파일이 너무 큽니다."}, status_code=413)
+        tmp = base / "work" / f".sub-{secrets.token_hex(6)}{os.path.splitext(name)[1].lower()}"
+        tmp.write_bytes(body)
+        try:
+            added = await run_in_threadpool(vod.add_subtitles, base, key, tmp, request.query_params.get("lang") or None)
+        except LookupError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=404)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": f"자막을 읽지 못했습니다: {exc}"}, status_code=400)
+        finally:
+            tmp.unlink(missing_ok=True)
+        if not added:
+            return JSONResponse({"ok": False, "error": "자막 내용을 찾지 못했습니다."}, status_code=400)
+        ctx.audit.log(tool="dash_vod_subtitles", params={"key": key, "name": name, "langs": added}, outcome="ok", risk="low")
+        return JSONResponse({"ok": True, "languages": added})
 
     async def api_vod_delete(request):
         if (d := _require_auth_json(request)):
@@ -855,6 +887,7 @@ def build_routes(ctx: AppContext, password: str) -> list[Route]:
         Route("/api/vod/upload", api_vod_upload, methods=["POST"]),
         Route("/api/vod/failed/{name}", api_vod_failed, methods=["POST", "DELETE"]),
         Route("/api/vod/{key}/title", api_vod_rename, methods=["POST"]),
+        Route("/api/vod/{key}/subtitles", api_vod_subtitles, methods=["POST"]),
         Route("/api/vod/{key}", api_vod_delete, methods=["DELETE"]),
         Route("/static/{path:path}", static_file),
     ]
