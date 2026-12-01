@@ -326,9 +326,53 @@ def ffmpeg_argv(src: Path, outdir: Path, p: Probe, rends: list[dict], progress: 
     return argv
 
 
+def _fmt_duration(sec: float) -> str:
+    sec = int(round(sec or 0))
+    h, m, x = sec // 3600, sec % 3600 // 60, sec % 60
+    return f"{h}:{m:02d}:{x:02d}" if h else f"{m}:{x:02d}"
+
+
+def _share_tags(meta: dict) -> str:
+    """메신저 링크 미리보기(Open Graph·Twitter) 태그.
+
+    카카오톡·iMessage·위챗·텔레그램은 링크를 받으면 이 태그를 읽어 썸네일·제목을
+    보여 준다. 썸네일은 대시보드 재생 목록과 같은 poster.jpg 이고, 크롤러가 따라갈 수
+    있게 **절대 URL** 이어야 한다(상대 경로는 대부분 무시한다).
+    """
+    key = meta.get("key") or ""
+    if not valid_key(key):
+        return ""
+    page = f"{public_base()}/{key}/"
+    title = html.escape(meta.get("title") or "영상", quote=True)
+    desc = html.escape(f"재생 시간 {_fmt_duration(meta.get('duration'))}", quote=True)
+    tags = [
+        '<meta property="og:type" content="video.other">',
+        f'<meta property="og:url" content="{page}">',
+        f'<meta property="og:title" content="{title}">',
+        f'<meta property="og:description" content="{desc}">',
+        f'<meta name="description" content="{desc}">',
+    ]
+    if meta.get("poster"):
+        tags.append(f'<meta property="og:image" content="{page}poster.jpg">')
+        tags.append('<meta property="og:image:type" content="image/jpeg">')
+        # 썸네일 크기 = 원본 비율로 가로 최대 1280 (process() 의 scale 과 같은 규칙)
+        try:
+            w, h = (int(x) for x in str(meta.get("source", "")).split("x"))
+            pw = min(1280, w)
+            tags.append(f'<meta property="og:image:width" content="{pw}">')
+            tags.append(f'<meta property="og:image:height" content="{_even(h * pw / w)}">')
+        except (ValueError, ZeroDivisionError):
+            pass
+        tags.append('<meta name="twitter:card" content="summary_large_image">')
+        tags.append(f'<meta name="twitter:image" content="{page}poster.jpg">')
+    tags.append(f'<meta name="twitter:title" content="{title}">')
+    return "\n".join(tags)
+
+
 def render_player(meta: dict) -> str:
     title = html.escape(meta.get("title") or "영상")
     poster = "poster.jpg" if meta.get("poster") else ""
+    share = _share_tags(meta)
     return f"""<!doctype html>
 <html lang="ko">
 <head>
@@ -337,6 +381,7 @@ def render_player(meta: dict) -> str:
 <meta name="robots" content="noindex, nofollow">
 <meta name="referrer" content="no-referrer">
 <title>{title}</title>
+{share}
 <style>
   :root {{ color-scheme: dark; }}
   html, body {{ margin: 0; background: #0b0b0c; color: #e8e8ea;
@@ -377,6 +422,25 @@ def render_player(meta: dict) -> str:
 </body>
 </html>
 """
+
+
+def refresh_players(base: Path) -> int:
+    """게시된 모든 영상의 index.html 을 현재 템플릿으로 다시 쓴다(미리보기 태그 등 반영)."""
+    n = 0
+    for mp in (base / "meta").glob("*.json"):
+        key = mp.stem
+        meta = read_meta(base, key)
+        pub = base / "public" / key
+        if not meta or not valid_key(key) or not pub.is_dir():
+            continue
+        new = render_player(meta)
+        idx = pub / "index.html"
+        if not idx.exists() or idx.read_text(encoding="utf-8") != new:
+            tmp = pub / ".index.html.tmp"
+            tmp.write_text(new, encoding="utf-8")
+            os.replace(tmp, idx)
+            n += 1
+    return n
 
 
 def install_player(base: Path) -> None:
@@ -510,6 +574,9 @@ def process(base: Path, src_in_inbox: Path) -> str:
 def worker(base: Path, interval: float = 10.0, once: bool = False) -> None:
     ensure_dirs(base)
     install_player(base)
+    updated = refresh_players(base)  # 템플릿이 바뀌었으면 기존 영상 페이지에도 반영
+    if updated:
+        log.info("플레이어 페이지 %d개 갱신", updated)
     recover(base)
     log.info("VOD 워커 시작: %s", base)
     while True:
@@ -541,10 +608,12 @@ def main(argv: list[str]) -> int:
             print(f"[failed] {f['name']}")
     elif cmd == "rename" and len(argv) >= 4:
         print("ok" if rename(base, argv[2], " ".join(argv[3:])) else "not found")
+    elif cmd == "refresh":
+        print(f"갱신 {refresh_players(base)}개")
     elif cmd == "delete" and len(argv) == 3:
         print("ok" if delete(base, argv[2]) else "not found")
     else:
-        print("사용법: python -m src.vod {worker|list|rename <키> <제목>|delete <키>}")
+        print("사용법: python -m src.vod {worker|list|refresh|rename <키> <제목>|delete <키>}")
         return 2
     return 0
 
