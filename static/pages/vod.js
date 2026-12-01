@@ -29,11 +29,48 @@ async function send(method, path, body) {
   return res.json().catch(() => ({ ok: false, error: "HTTP " + res.status }));
 }
 
+const SUB_RE = /\.(smi|sami|srt|vtt|ass|ssa)$/i;
+const LANG_CODES = { ko: "ko", kor: "ko", kr: "ko", en: "en", eng: "en", ja: "ja", jpn: "ja", zh: "zh", chi: "zh", zho: "zh" };
+
+function splitExt(name) {
+  const i = name.lastIndexOf(".");
+  return i > 0 ? [name.slice(0, i), name.slice(i)] : [name, ""];
+}
+
+// 자막 이름에 붙은 언어: '영화.en.srt' → { base: '영화', lang: 'en' }
+function subParts(name) {
+  const [stem, ext] = splitExt(name);
+  const [base, last] = splitExt(stem);
+  const lang = LANG_CODES[last.replace(".", "").toLowerCase()];
+  return lang ? { base, lang, ext } : { base: stem, lang: null, ext };
+}
+
+// 고른 영상·자막을 짝짓는다. 자막은 짝 영상 이름으로 바꿔 올린다(서버는 같은 이름끼리 붙인다).
+//  - 영상이 하나면 자막은 모두 그 영상의 것
+//  - 여럿이면 자막 이름이 영상 이름과 같은 것끼리
+function pairUploads(videos, subs) {
+  const items = [], notes = [];
+  const taken = new Set();
+  for (const s of subs) {
+    if (!SUB_RE.test(s.name)) { notes.push(`'${s.name}' 은 자막 파일(smi·srt·vtt·ass)이 아니라서 뺐습니다.`); continue; }
+    const { base, lang, ext } = subParts(s.name);
+    const v = videos.length === 1 ? videos[0] : videos.find((x) => splitExt(x.name)[0] === base);
+    if (!v) { notes.push(`'${s.name}' 과 이름이 같은 영상이 없어 뺐습니다.`); continue; }
+    const name = splitExt(v.name)[0] + (lang && lang !== "ko" ? "." + lang : "") + ext.toLowerCase();
+    if (taken.has(name)) { notes.push(`'${s.name}' — 같은 언어 자막이 이미 있어 뺐습니다.`); continue; }
+    taken.add(name);
+    items.push({ file: s, name, video: v.name, sub: true, lang });
+  }
+  // 자막을 먼저 올린다 — 워커가 영상을 집을 때 짝 자막이 이미 있어야 한다
+  for (const v of videos) items.push({ file: v, name: v.name, sub: false });
+  return { items, notes };
+}
+
 // fetch 는 업로드 진행률을 못 주므로 XHR
-function uploadFile(file, onProgress) {
+function uploadFile(file, onProgress, name) {
   return new Promise((resolve) => {
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", "/api/vod/upload?name=" + encodeURIComponent(file.name));
+    xhr.open("POST", "/api/vod/upload?name=" + encodeURIComponent(name || file.name));
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
     xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded / e.total * 100); };
     xhr.onload = () => {
@@ -71,13 +108,23 @@ export default {
     const upCard = el("div", { class: "card shadow-sm h-100" });
     upCard.appendChild(el("div", { class: "card-header", html: '<i class="bi bi-cloud-arrow-up"></i> 영상 올리기' }));
     const upBody = el("div", { class: "card-body" });
-    const input = el("input", { type: "file", class: "form-control", accept: "video/*,.mkv,.mts,.m2ts,.smi,.srt,.vtt,.ass", multiple: "" });
+    const input = el("input", { type: "file", class: "form-control", accept: "video/*,.mkv,.mts,.m2ts,.avi,.wmv,.flv", multiple: "", id: "vod-video" });
+    // 자막 칸은 형식 제한을 두지 않는다 — Safari(맥·아이폰)는 .smi 같은 낯선 확장자를
+    // accept 에 넣으면 선택 창에서 회색으로 막아 버린다. 고른 뒤 JS 에서 확인한다.
+    const subPick = el("input", { type: "file", class: "form-control", multiple: "", id: "vod-subs" });
+    const plan = el("div", { class: "small mt-2" });
+    const goBtn = el("button", { class: "btn btn-primary mt-2", disabled: "", id: "vod-go", html: '<i class="bi bi-upload"></i> 올리기' });
     const upList = el("div", { class: "mt-3 d-flex flex-column gap-2" });
     upBody.append(
+      el("label", { class: "form-label small fw-medium mb-1", for: "vod-video" }, "영상 파일"),
       input,
+      el("label", { class: "form-label small fw-medium mb-1 mt-2", for: "vod-subs" }, "자막 파일 (있으면 · smi·srt·vtt·ass)"),
+      subPick,
+      plan,
+      goBtn,
       el("div", { class: "form-text" },
-        "올리면 자동으로 변환(1080p·720p)된 뒤 위 목록에 공유 링크가 생깁니다. "
-        + "자막(.smi·.srt)은 영상과 같은 이름으로 함께 고르면 자동으로 붙습니다(언어가 여럿이면 '제목.en.srt')."),
+        "올리면 자동으로 변환(1080p·720p)된 뒤 위 목록에 공유 링크가 생깁니다. 자막은 이름을 맞출 필요 없이 "
+        + "고른 영상에 붙습니다(영상을 여러 개 고르면 이름이 같은 것끼리). 언어가 여럿이면 '제목.en.srt' 처럼 언어를 붙여 주세요."),
       upList,
     );
     upCard.appendChild(upBody);
@@ -170,13 +217,15 @@ export default {
           const r = await send("POST", `/api/vod/${v.key}/title`, { title: t });
           if (!r.ok) alert(r.error || "실패"); load(true);
         };
-        const subInput = el("input", { type: "file", accept: ".smi,.sami,.srt,.vtt,.ass,.ssa", style: "display:none" });
+        // accept 를 두지 않는다(Safari 가 .smi 를 막음) — 고른 뒤 확인
+        const subInput = el("input", { type: "file", style: "display:none" });
         const subBtn = el("button", { class: "btn btn-sm btn-outline-secondary", html: '<i class="bi bi-badge-cc"></i> 자막 추가' });
         subBtn.onclick = () => subInput.click();
         subInput.onchange = async () => {
           const f = subInput.files[0];
           subInput.value = "";
           if (!f) return;
+          if (!SUB_RE.test(f.name)) { alert("자막 파일(smi·srt·vtt·ass)을 골라 주세요."); return; }
           subBtn.disabled = true;
           const res = await fetch(`/api/vod/${v.key}/subtitles?name=${encodeURIComponent(f.name)}`, {
             method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: f,
@@ -222,14 +271,40 @@ export default {
       if (force || sig !== lastLibSig) { lastLibSig = sig; renderLibrary(res.videos); }
     };
 
-    const SUB_RE = /\.(smi|sami|srt|vtt|ass|ssa)$/i;
-    input.onchange = async () => {
-      // 자막을 먼저 올린다 — 워커가 영상을 집을 때 짝 자막이 이미 있어야 한다
-      const files = [...input.files].sort((a, b) => SUB_RE.test(b.name) - SUB_RE.test(a.name));
+    let pending = { items: [], notes: [] };
+    const refreshPlan = () => {
+      pending = pairUploads([...input.files], [...subPick.files]);
+      plan.innerHTML = "";
+      if (!input.files.length) {
+        if (subPick.files.length) {
+          plan.appendChild(el("div", { class: "text-secondary" },
+            `자막 ${subPick.files.length}개를 골랐습니다 — 붙일 영상 파일도 골라 주세요.`));
+        }
+        goBtn.setAttribute("disabled", "");
+        return;
+      }
+      const subs = pending.items.filter((x) => x.sub);
+      for (const x of subs) {
+        plan.appendChild(el("div", { class: "text-success" },
+          `자막 ${x.file.name} → ${x.video}` + (x.lang ? ` (${LANG[x.lang] || x.lang})` : "")));
+      }
+      for (const n of pending.notes) plan.appendChild(el("div", { class: "text-warning" }, n));
+      goBtn.removeAttribute("disabled");
+    };
+    input.onchange = refreshPlan;
+    subPick.onchange = refreshPlan;
+
+    goBtn.onclick = async () => {
+      const { items } = pending;
+      if (!items.some((x) => !x.sub)) return;
+      goBtn.setAttribute("disabled", "");
       input.value = "";
-      for (const file of files) {
+      subPick.value = "";
+      plan.innerHTML = "";
+      pending = { items: [], notes: [] };
+      for (const { file, name, sub } of items) {
         const label = el("div", { class: "d-flex justify-content-between small" }, [
-          el("span", { class: "text-truncate me-2" }, file.name),
+          el("span", { class: "text-truncate me-2" }, (sub ? "자막 · " : "") + name),
           el("span", { class: "text-secondary flex-shrink-0" }, fmtBytes(file.size)),
         ]);
         const pb = el("div", { class: "progress", style: "height:8px" },
@@ -239,10 +314,10 @@ export default {
         const r = await uploadFile(file, (p) => {
           pb.firstChild.style.width = p.toFixed(1) + "%";
           msg.textContent = `올리는 중 ${p.toFixed(0)}% — 이 페이지를 닫지 마세요.`;
-        });
+        }, name);
         if (r.ok) {
           pb.firstChild.classList.add("bg-success");
-          msg.textContent = "업로드 완료 — 곧 변환이 시작됩니다.";
+          msg.textContent = sub ? "자막 업로드 완료 — 영상 변환 때 함께 붙습니다." : "업로드 완료 — 곧 변환이 시작됩니다.";
         } else {
           pb.firstChild.classList.add("bg-danger");
           msg.className = "small text-danger";
