@@ -42,6 +42,10 @@
       </button>
       <span class="navbar-brand mb-0 h5 brand-toggle" id="page-title">🖥️ hosub 서버 대시보드</span>
       <div class="ms-auto d-flex align-items-center gap-2">
+        <!-- 외장 디스크 상태 — 항상 보인다(누르면 자세히). static/app.js refreshStorageBanner -->
+        <button class="btn btn-outline-secondary btn-sm" id="storage-pill" type="button" title="디스크 상태 확인 중">
+          <i class="bi bi-circle-fill text-secondary"></i> <span class="d-none d-sm-inline">디스크</span>
+        </button>
         <span class="text-secondary small d-none d-sm-inline" id="clock"></span>
         <button class="btn btn-outline-secondary btn-sm" id="theme-toggle" title="테마 전환">
           <i class="bi bi-moon-stars"></i>

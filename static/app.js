@@ -146,6 +146,58 @@ renderRoute();
 // 1분마다 읽어, 문제가 있으면 어느 페이지에 있든 맨 위에 띄운다. API: /api/storage
 const storageBanner = el("div", { id: "storage-banner" });
 content.parentNode.insertBefore(storageBanner, content);
+// 상단 상태 버튼(항상 보임)과, 누르면 펼쳐지는 디스크별 상세
+const storagePill = document.getElementById("storage-pill");
+const storageDetail = el("div", { id: "storage-detail", class: "card shadow-sm mb-3 d-none" });
+content.parentNode.insertBefore(storageDetail, content);
+let lastStorage = null;
+storagePill.addEventListener("click", () => {
+  storageDetail.classList.toggle("d-none");
+  renderStorageDetail();
+});
+
+const PROBLEM_KO = {
+  disk_absent: "디스크 빠짐", not_mounted: "마운트 안 됨", stale: "연결 끊김",
+  read_only: "읽기 전용 잠김", io_error: "입출력 오류", hung: "응답 없음",
+};
+
+function setPill(tone, text, title) {
+  const color = { ok: "text-success", bad: "text-danger", unknown: "text-secondary" }[tone];
+  storagePill.className = "btn btn-sm " + (tone === "bad" ? "btn-outline-danger" : "btn-outline-secondary");
+  storagePill.title = title;
+  storagePill.innerHTML = "";
+  storagePill.append(el("i", { class: `bi bi-circle-fill ${color}` }), " ",
+    el("span", { class: "d-none d-sm-inline" }, text));
+}
+
+function renderStorageDetail() {
+  if (storageDetail.classList.contains("d-none")) return;
+  storageDetail.innerHTML = "";
+  const s = lastStorage;
+  const head = el("div", { class: "card-header d-flex justify-content-between align-items-center" }, [
+    el("span", { html: '<i class="bi bi-device-hdd"></i> 외장 디스크 상태' }),
+    el("span", { class: "small text-secondary" },
+      s && s.monitor_last_run ? `1분마다 점검 · 마지막 ${fmtKst(s.monitor_last_run)}` : "감시 기록 없음"),
+  ]);
+  const body = el("div", { class: "card-body py-2" });
+  if (!s) {
+    body.appendChild(el("div", { class: "small text-secondary" }, "상태를 불러오지 못했습니다."));
+  } else {
+    for (const m of s.mounts || []) {
+      const li = m.last_incident;
+      body.appendChild(el("div", { class: "d-flex flex-wrap gap-2 align-items-baseline py-1 small" }, [
+        el("i", { class: `bi bi-circle-fill ${m.ok ? "text-success" : "text-danger"}` }),
+        el("span", { class: "fw-medium" }, `${m.label} (${m.path})`),
+        el("span", { class: m.ok ? "text-success" : "text-danger" },
+          m.ok ? "정상" : `${PROBLEM_KO[m.problem] || m.problem}${m.since ? " · " + fmtKst(m.since) + "부터" : ""}`),
+        el("span", { class: "text-secondary mono" }, m.device || ""),
+        li ? el("span", { class: "text-secondary" },
+          `· 지난 장애: ${PROBLEM_KO[li.problem] || li.problem} ${fmtKst(li.from)} ~ ${fmtKst(li.to)}`) : null,
+      ]));
+    }
+  }
+  storageDetail.append(head, body);
+}
 
 // 서버 기준 한국 시간으로 표시한다(보는 사람이 중국 등 다른 시간대에 있어도 같은 시각)
 function fmtKst(iso) {
@@ -164,11 +216,21 @@ async function refreshStorageBanner() {
   let s;
   try {
     const r = await fetch("/api/storage", { headers: { Accept: "application/json" } });
-    if (!r.ok) return;
+    if (!r.ok) throw new Error("HTTP " + r.status);
     s = await r.json();
   } catch {
+    lastStorage = null;
+    setPill("unknown", "디스크 ?", "디스크 상태를 불러오지 못했습니다");
+    renderStorageDetail();
     return;
   }
+  lastStorage = s;
+  const stale = s.monitor_last_run && Date.now() - new Date(s.monitor_last_run) > 5 * 60000;
+  const bad = (s.mounts || []).filter((m) => !m.ok);
+  if (bad.length) setPill("bad", "디스크 장애", bad.map((m) => `${m.path}: ${m.message}`).join("\n"));
+  else if (stale || !s.monitor_last_run) setPill("unknown", "디스크 감시 멈춤", "디스크 감시 타이머가 돌지 않습니다");
+  else setPill("ok", "디스크 정상", (s.mounts || []).map((m) => `${m.path} 정상`).join(", ") + " · 누르면 자세히");
+  renderStorageDetail();
   storageBanner.innerHTML = "";
   for (const m of s.mounts || []) {
     if (m.ok) {
