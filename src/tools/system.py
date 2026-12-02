@@ -4,15 +4,20 @@ from __future__ import annotations
 
 from mcp.server.fastmcp import FastMCP
 
-from .. import service_ops, sysinfo
+from .. import service_ops, storage_health, sysinfo
 from ..context import AppContext
 
 
 def register(mcp: FastMCP, ctx: AppContext) -> None:
     @mcp.tool()
     def get_system_status() -> dict:
-        """서버의 CPU/메모리/스왑/디스크/업타임과 메모리 상위 프로세스를 조회한다."""
+        """서버의 CPU/메모리/스왑/디스크/업타임과 메모리 상위 프로세스를 조회한다.
+
+        storage: /data·/mnt/hdd 외장 디스크 감시 결과(연결 끊김·읽기 전용·입출력 오류).
+        storage.ok 가 false 면 그 디스크를 쓰는 기능이 멈춘 상태다 — docs/STORAGE.md 참고.
+        """
         data = sysinfo.collect_status()
+        data["storage"] = storage_health.summary()
         ctx.audit.log(tool="get_system_status", outcome="ok", risk="low")
         return data
 

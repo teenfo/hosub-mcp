@@ -30,7 +30,7 @@ from starlette.responses import (
 )
 from starlette.routing import Route
 
-from . import gateway, jw, service_ops, sysinfo, vod
+from . import gateway, jw, service_ops, storage_health, sysinfo, vod
 from .context import AppContext
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
@@ -153,6 +153,12 @@ def build_routes(ctx: AppContext, password: str) -> list[Route]:
         if (d := _require_auth_json(request)):
             return d
         return JSONResponse(sysinfo.collect_status())
+
+    async def api_storage(request):
+        """외장 디스크 상태 — 모든 페이지 상단 경고용(static/app.js)."""
+        if (d := _require_auth_json(request)):
+            return d
+        return JSONResponse(await run_in_threadpool(storage_health.summary))
 
     async def api_services(request):
         if (d := _require_auth_json(request)):
@@ -848,6 +854,7 @@ def build_routes(ctx: AppContext, password: str) -> list[Route]:
         Route("/favicon.ico", favicon),
         Route("/api/status", api_status),
         Route("/api/services", api_services),
+        Route("/api/storage", api_storage),
         Route("/api/jobs", api_jobs),
         Route("/api/audit", api_audit),
         Route("/api/briefing", api_briefing),
