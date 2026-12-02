@@ -141,6 +141,75 @@ async function renderRoute() {
 window.addEventListener("hashchange", renderRoute);
 renderRoute();
 
+// --- 외장 디스크 경고 (모든 페이지 상단) ---
+// 2026-12-02 에 /data 가 끊긴 채 10시간 동안 아무도 몰랐다. 감시 타이머(1분)의 결과를
+// 1분마다 읽어, 문제가 있으면 어느 페이지에 있든 맨 위에 띄운다. API: /api/storage
+const storageBanner = el("div", { id: "storage-banner" });
+content.parentNode.insertBefore(storageBanner, content);
+
+// 서버 기준 한국 시간으로 표시한다(보는 사람이 중국 등 다른 시간대에 있어도 같은 시각)
+function fmtKst(iso) {
+  if (!iso) return "";
+  const p = Object.fromEntries(new Intl.DateTimeFormat("ko-KR", {
+    timeZone: "Asia/Seoul", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false,
+  }).formatToParts(new Date(iso)).map((x) => [x.type, x.value]));
+  return `${p.month}/${p.day} ${p.hour}:${p.minute} (한국)`;
+}
+function fmtSpan(iso) {
+  const m = Math.max(0, Math.round((Date.now() - new Date(iso)) / 60000));
+  return m < 60 ? `${m}분` : `${Math.floor(m / 60)}시간 ${m % 60}분`;
+}
+
+async function refreshStorageBanner() {
+  let s;
+  try {
+    const r = await fetch("/api/storage", { headers: { Accept: "application/json" } });
+    if (!r.ok) return;
+    s = await r.json();
+  } catch {
+    return;
+  }
+  storageBanner.innerHTML = "";
+  for (const m of s.mounts || []) {
+    if (m.ok) {
+      // 최근 24시간 안에 복구된 장애는 한 줄로 알려 준다(닫으면 그 장애는 다시 안 보임)
+      const li = m.last_incident;
+      const key = li && `hosub:storage-ack:${m.path}:${li.from}`;
+      let acked = false;
+      try { acked = key && localStorage.getItem(key); } catch { /* 저장소 막힘 */ }
+      if (li && Date.now() - new Date(li.to) < 86400000 && !acked) {
+        const close = el("button", { type: "button", class: "btn-close btn-sm ms-2", "aria-label": "닫기" });
+        close.onclick = () => { try { localStorage.setItem(key, "1"); } catch { /* */ } refreshStorageBanner(); };
+        storageBanner.appendChild(el("div", { class: "alert alert-warning py-2 small d-flex align-items-center" }, [
+          el("span", { class: "flex-grow-1" },
+            `${m.label}(${m.path}) 장애가 있었고 복구됐습니다: ${fmtKst(li.from)} ~ ${fmtKst(li.to)}. `
+            + "그 사이 업로드·작업은 다시 해야 할 수 있습니다."),
+          close,
+        ]));
+      }
+      continue;
+    }
+    storageBanner.appendChild(el("div", { class: "alert alert-danger mb-3", role: "alert" }, [
+      el("div", { class: "fw-semibold", html: '<i class="bi bi-exclamation-octagon-fill"></i> ' }, [
+        `${m.label}(${m.path}) — ${m.message}`,
+      ]),
+      el("div", { class: "small mt-1" },
+        (m.since ? `${fmtKst(m.since)}부터 · ${fmtSpan(m.since)}째. ` : "방금 감지됨. ")
+        + (m.impact ? `멈춘 기능: ${m.impact}.` : "")),
+      m.detail ? el("div", { class: "small mt-1 mono" }, m.detail) : null,
+      el("div", { class: "small mt-1" },
+        "Claude 에게 「hosub 디스크 복구해 줘」라고 요청하세요 (절차: docs/STORAGE.md)."),
+    ]));
+  }
+  // 감시 자체가 멈췄으면 경고도 조용해진다 — 그것도 알린다
+  if (s.monitor_last_run && Date.now() - new Date(s.monitor_last_run) > 5 * 60000) {
+    storageBanner.appendChild(el("div", { class: "alert alert-secondary py-2 small" },
+      `디스크 감시가 ${fmtSpan(s.monitor_last_run)}째 실행되지 않았습니다 (hosub-storage-check.timer 확인 필요).`));
+  }
+}
+refreshStorageBanner();
+setInterval(refreshStorageBanner, 60000);
+
 // --- 테마 토글 ---
 const themeBtn = document.getElementById("theme-toggle");
 function applyThemeIcon() {

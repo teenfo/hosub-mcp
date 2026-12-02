@@ -1,0 +1,16 @@
+# /etc/systemd/system/hosub-storage-check.service
+# 외장 디스크(/data·/mnt/hdd) 감시 — hosub-storage-check.timer 가 1분마다 부른다.
+# 결과는 data/storage-health.json(시스템 디스크)에 남고, 대시보드가 모든 페이지 상단에
+# 경고로 띄운다. 장애여도 0 으로 끝난다(실패 유닛을 쌓지 않음) — 장애는 저널에 남긴다.
+# 설치·복구 절차: docs/STORAGE.md
+[Unit]
+Description=Hosub external disk health check (/data, /mnt/hdd)
+
+[Service]
+Type=oneshot
+User=hosub
+Group=hosub
+WorkingDirectory=/opt/hosub-mcp
+ExecStart=/opt/hosub-mcp/.venv/bin/python -m src.storage_health
+# 죽은 디스크를 읽다 멈춰도 감시가 쌓이지 않게(점검 자체는 5초 제한)
+TimeoutStartSec=30
