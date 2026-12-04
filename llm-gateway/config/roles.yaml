@@ -89,7 +89,8 @@ roles:
     model: qwen4:35b-a3b
     lane: batch
     timeout: 300
-    system: "너는 유능한 어시스턴트다. 정확하고 간결하게 답한다."
+    # 외부 사용자는 영어로도 묻는다 — 한국어 지시문만 두면 영어 질문에도 한국어로 답했다(실측)
+    system: "You are a capable assistant. Always reply in the same language as the user's message, accurately and concisely."
     options: { temperature: 0.6, think: false }
 
   # 새 모델 실사용 시험용 — 소비자 없음(hosub 관리자만). 운영 역할을 바꾸지 않고
