@@ -80,6 +80,51 @@ def _json_ok(text: str) -> bool:
         return False
 
 
+def _json_obj(text: str):
+    s = (text or "").strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", s)
+    a, b = s.find("{"), s.rfind("}")
+    if a < 0 or b <= a:
+        return None
+    try:
+        return json.loads(s[a:b + 1])
+    except ValueError:
+        return None
+
+
+def merge_json_repair(original: str, repaired: str) -> str | None:
+    """JSON 답의 교정본에서 **외국 문자가 있던 문자열 값만** 가져온다.
+
+    ⚠️ 실측(2026-12-04 TNM 분류 1시간): 교정 패스가 한자 단어만 고치는 게 아니라
+    영어 열거값까지 번역했다("neutral" → "중립") — 20건 전부 교정을 거친 답이었고
+    스키마 위반으로 재시도·실패가 늘었다. 그래서 키·구조와 외국 문자가 없던 값은
+    원문 그대로 두고, 외국 문자가 있던 값만 교정본 것으로 바꾼다.
+    구조가 달라졌으면 None(호출부가 글자 지우기로 넘어간다).
+    """
+    a, b = _json_obj(original), _json_obj(repaired)
+    if a is None or b is None:
+        return None
+
+    def merge(x, y):
+        if isinstance(x, dict):
+            if not isinstance(y, dict) or set(x) != set(y):
+                raise ValueError("keys")
+            return {k: merge(x[k], y[k]) for k in x}
+        if isinstance(x, list):
+            if not isinstance(y, list) or len(x) != len(y):
+                raise ValueError("list")
+            return [merge(i, j) for i, j in zip(x, y)]
+        if isinstance(x, str) and FOREIGN_RE.search(x):
+            return y if isinstance(y, str) else x
+        return x
+
+    try:
+        return json.dumps(merge(a, b), ensure_ascii=False)
+    except ValueError:
+        return None
+
+
 # --- 계산식 다시 계산 -------------------------------------------------------------
 
 _NUM = r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?"
