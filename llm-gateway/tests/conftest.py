@@ -85,6 +85,9 @@ class FakeOllama:
         # A/B 비교용 성능 흉내 (모델 → 나노초)
         self.eval_ns: dict[str, int] = {}
         self.load_ns: dict[str, int] = {}
+        # 대화(/api/chat) 제어
+        self.chat_calls: list[dict] = []
+        self.chat_replies: list[dict] = []
 
     async def generate(self, *, model, prompt, system=None, options=None,
                        timeout=180, client=None, keep_alive=None) -> GenerateResult:
@@ -110,6 +113,27 @@ class FakeOllama:
             )
         finally:
             self.concurrent -= 1
+
+    async def chat(self, *, model, messages, tools=None, options=None,
+                   timeout=180, client=None, keep_alive=None) -> GenerateResult:
+        """대화 잡(OpenAI 호환 입구). chat_replies 가 있으면 순서대로 돌려준다."""
+        self.calls.append(model)
+        self.options_seen.append(options)
+        self.chat_calls.append({"model": model, "messages": messages, "tools": tools,
+                                "options": options})
+        if self.fail_times > 0:
+            self.fail_times -= 1
+            raise BackendError("가짜 실패", retryable=self.retryable)
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        r = self.chat_replies.pop(0) if self.chat_replies else {}
+        last = next((m.get("content") for m in reversed(messages) if m.get("role") == "user"), "")
+        return GenerateResult(
+            response=r.get("content", f"[{model}] {str(last)[:20]}"),
+            eval_count=10, duration_ms=5, prompt_eval_count=7,
+            eval_duration=500_000_000,
+            tool_calls=r.get("tool_calls"), done_reason=r.get("done_reason", "stop"),
+        )
 
     async def embed(self, *, model, inputs, timeout=60):
         from app.ollama import EmbedResult

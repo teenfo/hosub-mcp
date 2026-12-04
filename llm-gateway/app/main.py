@@ -16,7 +16,7 @@ from pathlib import Path
 import yaml
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import JSONResponse, PlainTextResponse, Response
+from starlette.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
@@ -33,6 +33,7 @@ from .config import (
     validate_model_name,
     validate_role_fields,
 )
+from . import openai_compat as oai
 from .meta import build_meta, build_openapi
 from .notify import SlackNotifier
 from .ollama import BackendError, InputTooLong, OllamaClient
@@ -46,6 +47,7 @@ from .store import (
     QUEUED,
     RUNNING,
     SUCCEEDED,
+    TERMINAL,
     Store,
 )
 
@@ -353,6 +355,102 @@ def build_app(
         job = store.get_job(job["id"])
         pos = store.queue_position(job["id"])
         return JSONResponse(_job_response(job, queue_position=pos))
+
+    # ---------- OpenAI 호환 입구 (app/openai_compat.py) ----------
+    def _oai_auth(request: Request):
+        """인증·레이트리밋은 같은 규칙, 오류 본문만 OpenAI 모양으로."""
+        svc, err = _auth(request)
+        if err is None:
+            return svc, None
+        if err.status_code == 429:
+            body = oai.error_body(f"분당 호출 한도 초과", type_="rate_limit_error",
+                                  code="rate_limited")
+        else:
+            body = oai.error_body("API 키가 없거나 틀렸습니다.", type_="authentication_error",
+                                  code="invalid_api_key")
+        return None, JSONResponse(body, status_code=err.status_code, headers=dict(err.headers))
+
+    async def oai_models(request: Request):
+        """OpenAI 호환 모델 목록 — 이 토큰이 쓸 수 있는 역할이 곧 모델 ID 다."""
+        svc, err = _oai_auth(request)
+        if err:
+            return err
+        return JSONResponse(oai.list_models(roles, svc))
+
+    async def oai_chat_completions(request: Request):
+        """OpenAI 호환 Chat Completions. 대화 잡으로 바꿔 큐에 넣고 끝까지 기다린다."""
+        svc, err = _oai_auth(request)
+        if err:
+            return err
+        body = await _json_body(request)
+        try:
+            role = oai.resolve_role(body.get("model"), roles, svc)
+            messages = oai.convert_messages(body.get("messages"), role.system)
+            tools = oai.convert_tools(body.get("tools"))
+        except oai.CompatError as exc:
+            return JSONResponse(exc.body(), status_code=exc.status)
+        limit = role.max_prompt_chars or MAX_PROMPT_CHARS
+        got = oai.prompt_chars(messages)
+        if got > limit:
+            return JSONResponse(oai.error_body(
+                f"입력이 너무 깁니다({got}자 > {limit}자).",
+                type_="invalid_request_error", code="context_length_exceeded"), status_code=413)
+        label = str(body.get("model"))
+        job = store.create_job(
+            service=svc.name, role=role.name, model=role.model, lane=role.lane,
+            prompt=oai.summary_prompt(messages)[:2000], system=None,
+            metadata={"via": "openai"},
+            options=oai.build_options(role.options, body), timeout=role.timeout,
+            chat={"messages": messages, "tools": tools},
+        )
+        # 대기열 + 실행을 합친 상한. 넘으면 잡은 계속 돌 수 있지만 이 연결은 끝낸다.
+        deadline = role.timeout + 300
+
+        def _failed(j) -> JSONResponse:
+            return JSONResponse(oai.error_body(
+                f"생성 실패: {j.get('error') or j['status']}", type_="api_error",
+                code="generation_failed"), status_code=502)
+
+        if body.get("stream"):
+            include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
+
+            async def events():
+                finished = False
+                try:
+                    yield oai.first_chunk(job["id"], label)
+                    waited = 0.0
+                    while waited < deadline:
+                        if await scheduler.wait_for(job["id"], 10):
+                            break
+                        waited += 10
+                        yield b": keep-alive\n\n"   # 프록시·클라이언트 유휴 타임아웃 방지
+                    j = store.get_job(job["id"])
+                    if j["status"] == SUCCEEDED:
+                        finished = True
+                        for chunk in oai.stream_chunks(j, label, include_usage=include_usage):
+                            yield chunk
+                    else:
+                        finished = j["status"] in TERMINAL
+                        msg = j.get("error") or ("시간 초과" if not finished else j["status"])
+                        yield oai.sse(oai.error_body(f"생성 실패: {msg}", type_="api_error",
+                                                     code="generation_failed"))
+                        yield oai.sse("[DONE]")
+                finally:
+                    if not finished:
+                        store.cancel(job["id"], svc.name)  # 대기 중이면 취소(실행 중이면 무시됨)
+
+            return StreamingResponse(events(), media_type="text/event-stream",
+                                     headers={"Cache-Control": "no-cache",
+                                              "X-Accel-Buffering": "no"})
+
+        if not await scheduler.wait_for(job["id"], deadline):
+            store.cancel(job["id"], svc.name)
+            return JSONResponse(oai.error_body("시간 초과", type_="api_error", code="timeout"),
+                                status_code=504)
+        j = store.get_job(job["id"])
+        if j["status"] != SUCCEEDED:
+            return _failed(j)
+        return JSONResponse(oai.completion(j, label))
 
     async def embed(request: Request):
         """텍스트 임베딩. **이 엔드포인트만 잡이 아니다.**
@@ -1329,6 +1427,8 @@ def build_app(
         Route("/healthz", healthz),
         Route("/v1/generate", generate, methods=["POST"]),
         Route("/v1/embed", embed, methods=["POST"]),
+        Route("/v1/models", oai_models, methods=["GET"]),
+        Route("/v1/chat/completions", oai_chat_completions, methods=["POST"]),
         Route("/v1/jobs", list_jobs, methods=["GET"]),
         Route("/v1/jobs/{job_id}", get_job, methods=["GET"]),
         Route("/v1/jobs/{job_id}", cancel_job, methods=["DELETE"]),

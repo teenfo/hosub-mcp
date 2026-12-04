@@ -452,16 +452,32 @@ class Scheduler:
         # keep_alive(10분)로 잡아 두면 그동안 맥 전체가 느려진다.
         keep_alive = (job.get("metadata") or {}).get("keep_alive")
         # 모델 버릇 가드(app/guards.py). A/B 비교는 모델 날것을 재야 하므로 끈다.
-        guard = None if job["role"] == "_compare" else self.roles.guard_for(model)
+        model_guard = self.roles.guard_for(model)
+        guard = None if job["role"] == "_compare" else model_guard
+        # 모델 고정 옵션(num_ctx 등)은 A/B 비교에도 건다 — 값이 다르면 Ollama 가
+        # 모델을 다시 올려 측정도 운영도 망가진다.
+        if model_guard and model_guard.options:
+            options = {**(options or {}), **model_guard.options}
+        chat = job.get("chat")
         try:
-            result = await self.client.generate(
-                model=model,
-                prompt=job["prompt"],
-                system=guards.merge_system(job["system"], guard),
-                options=options,
-                timeout=timeout,
-                keep_alive=keep_alive,
-            )
+            if chat:
+                result = await self.client.chat(
+                    model=model,
+                    messages=guards.merge_system_messages(chat.get("messages") or [], guard),
+                    tools=chat.get("tools"),
+                    options=options,
+                    timeout=timeout,
+                    keep_alive=keep_alive,
+                )
+            else:
+                result = await self.client.generate(
+                    model=model,
+                    prompt=job["prompt"],
+                    system=guards.merge_system(job["system"], guard),
+                    options=options,
+                    timeout=timeout,
+                    keep_alive=keep_alive,
+                )
         except BackendError as exc:
             await self._handle_failure(job, exc)
         except Exception as exc:  # 예상 못한 오류도 잡 단위로 격리
@@ -469,7 +485,14 @@ class Scheduler:
         else:
             metrics = result.metrics() if hasattr(result, "metrics") else None
             response = result.response
-            if guard is not None:
+            tool_calls = getattr(result, "tool_calls", None)
+            if chat:
+                # 도구 호출·종료 사유는 OpenAI 호환 응답을 만들 때 필요하다
+                metrics = {**(metrics or {}),
+                           "done_reason": getattr(result, "done_reason", None)}
+                if tool_calls:
+                    metrics["tool_calls"] = tool_calls
+            if guard is not None and response:
                 response, guard_info = await self._apply_guard(
                     guard, model, response, timeout=timeout, keep_alive=keep_alive)
                 if guard_info:
@@ -522,7 +545,7 @@ class Scheduler:
             text = cur
             log.info("가드: %s 외국 문자 교정 %s", model, info)
         if guard.verify_math:
-            text, fixes = guards.fix_math(text)
+            text, fixes = guards.fix_math_outside_code(text)
             if fixes:
                 info["math_fixes"] = fixes[:10]
                 log.info("가드: %s 계산 바로잡음 %s", model, fixes[:3])

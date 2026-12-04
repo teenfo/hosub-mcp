@@ -96,6 +96,8 @@ ENDPOINT_SUMMARIES: dict[tuple[str, str], str] = {
     ("GET", "/v1/jobs/{job_id}"): "잡 조회(본인 서비스 것만)",
     ("DELETE", "/v1/jobs/{job_id}"): "취소(대기 중인 것만)",
     ("GET", "/v1/roles"): "쓸 수 있는 역할·모델",
+    ("GET", "/v1/models"): "OpenAI 호환 모델 목록(역할 이름 = 모델 ID)",
+    ("POST", "/v1/chat/completions"): "OpenAI 호환 대화 생성(스트리밍·도구 호출 지원)",
     ("GET", "/v1/status"): "백엔드·레인 큐·사용량",
     ("GET", "/v1/models/requests"): "모델 설치 요청 목록",
     ("POST", "/v1/models/requests"): "[관리] 모델 설치 요청 승인·거부",
@@ -562,6 +564,53 @@ def _consumer_paths(limits: dict, gen_roles: list[str], emb_roles: list[str]) ->
                     "service": {"type": "string"},
                     "roles": {"type": "array",
                               "items": {"$ref": "#/components/schemas/Role"}}}}}}},
+                **errs},
+        }},
+        "/v1/models": {"get": {
+            "operationId": "listModelsOpenAI",
+            "summary": "OpenAI 호환 모델 목록(역할 이름 = 모델 ID)",
+            "description": "OpenAI SDK·코딩 도구의 'Custom model API' 설정용. 모델 ID 는 "
+                           "역할 이름이다(실제 모델은 backend_model 에 참고로).",
+            "responses": {"200": {"description": "OpenAI list 모양",
+                "content": {"application/json": {"schema": {"type": "object",
+                    "properties": {"object": {"type": "string", "const": "list"},
+                                   "data": {"type": "array", "items": {"type": "object",
+                                       "properties": {"id": {"type": "string", "enum": gen_roles},
+                                                      "object": {"type": "string"},
+                                                      "owned_by": {"type": "string"},
+                                                      "backend_model": {"type": "string"}}}}}}}}},
+                **errs},
+        }},
+        "/v1/chat/completions": {"post": {
+            "operationId": "chatCompletionsOpenAI",
+            "summary": "OpenAI 호환 대화 생성(스트리밍·도구 호출 지원)",
+            "description": "OpenAI Chat Completions 와 같은 요청·응답 모양. model 은 역할 "
+                           "이름. 내부적으로 대화 잡이 되어 같은 대기열·한도·모델 가드를 탄다. "
+                           "stream=true 면 답이 끝날 때 한 조각으로 오고, 그 전에는 SSE "
+                           "주석(: keep-alive)으로 연결을 유지한다. 오류 본문은 OpenAI 모양"
+                           "({error:{message,type,code}}).",
+            "requestBody": {"required": True, "content": {"application/json": {"schema": {
+                "type": "object", "required": ["model", "messages"],
+                "properties": {
+                    "model": {"type": "string", "enum": gen_roles},
+                    "messages": {"type": "array", "items": {"type": "object"}},
+                    "tools": {"type": "array", "items": {"type": "object"}},
+                    "stream": {"type": "boolean"},
+                    "temperature": {"type": "number"}, "top_p": {"type": "number"},
+                    "max_tokens": {"type": "integer"}, "seed": {"type": "integer"},
+                    "stop": {"oneOf": [{"type": "string"},
+                                       {"type": "array", "items": {"type": "string"}}]},
+                }}}}},
+            "responses": {
+                "200": {"description": "chat.completion (stream 이면 text/event-stream)",
+                        "content": {"application/json": {"schema": {"type": "object",
+                                    "additionalProperties": True}},
+                                    "text/event-stream": {"schema": {"type": "string"}}}},
+                "400": {"description": "요청 형식 오류(OpenAI 오류 모양)"},
+                "404": {"description": "모르는 모델(역할)"},
+                "413": {"description": "입력 초과"},
+                "502": {"description": "생성 실패"},
+                "504": {"description": "시간 초과"},
                 **errs},
         }},
         "/v1/status": {"get": {

@@ -498,7 +498,7 @@ def _parse_guards(node) -> dict:
         return {}
     if not isinstance(node, dict):
         raise ConfigError("model_guards 는 매핑이어야 합니다")
-    allowed = {"system_suffix", "korean_script", "verify_math", "repair_passes"}
+    allowed = {"system_suffix", "korean_script", "verify_math", "repair_passes", "options"}
     out = {}
     for prefix, cfg in node.items():
         if not isinstance(cfg, dict):
@@ -506,7 +506,11 @@ def _parse_guards(node) -> dict:
         unknown = set(cfg) - allowed
         if unknown:
             raise ConfigError(f"model_guards.{prefix} 알 수 없는 키: {sorted(unknown)}")
+        opts = cfg.get("options")
+        if opts is not None and not isinstance(opts, dict):
+            raise ConfigError(f"model_guards.{prefix}.options 는 매핑이어야 합니다")
         out[str(prefix)] = ModelGuard(
+            options=dict(opts) if opts else None,
             system_suffix=cfg.get("system_suffix"),
             korean_script=bool(cfg.get("korean_script", False)),
             verify_math=bool(cfg.get("verify_math", False)),
