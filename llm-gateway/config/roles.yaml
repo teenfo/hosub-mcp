@@ -82,6 +82,16 @@ roles:
     system: "너는 유능한 한국어 어시스턴트다. 정확하고 간결하게 답한다."
     options: { temperature: 0.6, think: false }
 
+  # 외부 개발자용 범용 역할 (services.yaml ext1). general 과 분리해 둔다 —
+  # 내부 용도로 general 의 모델을 바꿔도 외부 동작이 따라 바뀌지 않게.
+  # batch 레인: 외부 요청이 몰려도 interactive(TNM 분류 등)가 먼저 돈다.
+  ext_general:
+    model: qwen4:35b-a3b
+    lane: batch
+    timeout: 300
+    system: "너는 유능한 어시스턴트다. 정확하고 간결하게 답한다."
+    options: { temperature: 0.6, think: false }
+
   # 새 모델 실사용 시험용 — 소비자 없음(hosub 관리자만). 운영 역할을 바꾸지 않고
   # 가드(model_guards)까지 포함한 실제 경로로 새 모델을 재 본다. 모델은 시험 대상에 맞춰 바꾼다.
   trial:
