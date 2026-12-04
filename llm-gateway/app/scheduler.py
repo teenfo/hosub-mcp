@@ -534,7 +534,15 @@ class Scheduler:
                 cand = (fixed.response or "")
                 # 안전장치: 내용이 크게 달라지거나(길이 ±30%) JSON 이 깨지면 교정본을 버린다
                 ratio = len(cand) / max(1, len(cur))
-                if not cand.strip() or not 0.7 <= ratio <= 1.3 or (was_json and not guards._json_ok(cand)):
+                if was_json and cand.strip():
+                    # JSON 은 외국 문자가 있던 값만 교정본에서 가져온다(열거값 번역 방지)
+                    merged = guards.merge_json_repair(cur, cand)
+                    if merged is None:
+                        info["repair_rejected"] = "json_structure"
+                        break
+                    cur = merged
+                    continue
+                if not cand.strip() or not 0.7 <= ratio <= 1.3:
                     info["repair_rejected"] = round(ratio, 2)
                     break
                 cur = cand

@@ -291,3 +291,28 @@ def test_paren_after_time_expression_is_not_its_result():
 ])
 def test_division_quotient_is_left_alone(text):
     assert guards.fix_math(text) == (text, [])
+
+
+@pytest.mark.asyncio
+async def test_json_repair_keeps_enum_values(store):
+    """⚠️ 회귀(2026-12-04 TNM 1시간 점검): 교정 패스가 한자 단어와 함께 영어 열거값까지
+    번역해 "neutral" → "중립" 이 됐고(20건 전부), 분류 스키마 위반이 늘었다."""
+    roles = _roles(GUARD)
+    orig = {"category": "기타", "impact_direction": "neutral", "impact_horizon": "short",
+            "confidence": 0.7, "reason": "英 정부 발표를 인용한 해설 기사로 직접 영향은 작다.",
+            "summary": "정부 정책 해설 기사로 회사 실적과 직접 관련이 없는 내용이다."}
+    repaired = {**orig, "impact_direction": "중립", "impact_horizon": "단기",
+                "reason": "영국 정부 발표를 인용한 해설 기사로 직접 영향은 작다."}
+    fake = ScriptedOllama([json.dumps(orig, ensure_ascii=False),
+                           json.dumps(repaired, ensure_ascii=False)])
+    job = await _run_one(store, roles, fake)
+    out = json.loads(job["response"])
+    assert out["impact_direction"] == "neutral" and out["impact_horizon"] == "short"
+    assert out["reason"].startswith("영국 정부")      # 외국 문자가 있던 값만 교정본으로
+
+
+def test_merge_json_repair_rejects_structure_change():
+    a = '{"a": "英 x", "b": "neutral"}'
+    assert guards.merge_json_repair(a, '{"a": "영국 x"}') is None
+    assert json.loads(guards.merge_json_repair(a, '{"a": "영국 x", "b": "중립"}')) == \
+        {"a": "영국 x", "b": "neutral"}
