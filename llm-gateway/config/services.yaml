@@ -28,6 +28,14 @@ services:
     allow_roles: ["summarize", "general"]
     rate_limit_per_min: 60
 
+  # 외부 개발자 1 (2026-12-04) — 집 밖에서 Caddy(/llm/v1/*)로 들어온다.
+  # 토큰이 유일한 통제라 전용 역할 하나만 열고 한도를 낮게 잡는다.
+  # 회수: 이 블록을 지우거나 .env 의 LLMGW_TOKEN_EXT1 을 바꾸고 systemctl reload llm-gateway.
+  ext1:
+    token_env: LLMGW_TOKEN_EXT1
+    allow_roles: ["ext_general"]
+    rate_limit_per_min: 30
+
   # 예시) BCL Portal 을 붙일 때 — 이 3줄이면 끝
   # bcl:
   #   token_env: LLMGW_TOKEN_BCL
