@@ -63,6 +63,11 @@ def test_bad_token_gets_openai_shaped_401(env):
     r = c.get("/v1/models", headers={"Authorization": "Bearer nope"})
     assert r.status_code == 401
     assert r.json()["error"]["type"] == "authentication_error"
+    # ⚠️ 회귀: 원래 오류의 Content-Length 를 복사해 본문 길이와 어긋났다(HTTP/2 스트림 리셋)
+    assert int(r.headers["content-length"]) == len(r.content)
+    assert r.headers["www-authenticate"] == "Bearer"
+    r = c.post("/v1/chat/completions", json={"model": "fast", "messages": []})
+    assert r.status_code == 401 and int(r.headers["content-length"]) == len(r.content)
 
 
 # --- 대화 생성 ---------------------------------------------------------------

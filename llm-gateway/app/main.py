@@ -363,12 +363,15 @@ def build_app(
         if err is None:
             return svc, None
         if err.status_code == 429:
-            body = oai.error_body(f"분당 호출 한도 초과", type_="rate_limit_error",
+            body = oai.error_body("분당 호출 한도 초과", type_="rate_limit_error",
                                   code="rate_limited")
         else:
             body = oai.error_body("API 키가 없거나 틀렸습니다.", type_="authentication_error",
                                   code="invalid_api_key")
-        return None, JSONResponse(body, status_code=err.status_code, headers=dict(err.headers))
+        # ⚠️ err.headers 를 통째로 복사하면 원래 본문의 Content-Length(24)가 따라와
+        #    새 본문 길이와 어긋난다 → 프록시가 HTTP/2 스트림을 끊었다(2026-12-04 실측).
+        headers = {"WWW-Authenticate": "Bearer"} if err.status_code == 401 else {}
+        return None, JSONResponse(body, status_code=err.status_code, headers=headers)
 
     async def oai_models(request: Request):
         """OpenAI 호환 모델 목록 — 이 토큰이 쓸 수 있는 역할이 곧 모델 ID 다."""
