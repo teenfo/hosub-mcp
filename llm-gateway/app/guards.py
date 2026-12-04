@@ -114,7 +114,8 @@ _PCT_DIRECT = re.compile(
 # A − B = C (정수·소수)
 _SUB = re.compile(rf"(?<![\d.,:])({_NUM})\s*[-−]\s*({_NUM})\s*=\s*({_NUM})(?![\d:])")
 # A ÷ B = C   (비율이 아닌 나눗셈: 평균 등. "894초 ÷ 3 = 298초")
-_DIV = re.compile(rf"(?<![\d.,:])({_NUM})\s*초?\s*[÷]\s*({_NUM})\s*=\s*\**\s*(?:약\s*)?({_NUM})(?![\d.,:]|\s*%)")
+# ⚠️ "295 ÷ 60 = 4분 55초" 같은 몫 표기는 고치지 않는다(평가 중 5분 55초로 망가뜨린 오탐).
+_DIV = re.compile(rf"(?<![\d.,:])({_NUM})\s*초?\s*[÷]\s*({_NUM})\s*=\s*\**\s*(?:약\s*)?({_NUM})(?![\d.,:]|\s*(?:%|분|시간|나머지|…|\.\.\.))")
 # m:ss − m:ss = m:ss  (분:초 뺄셈)
 _SUB_TIME = re.compile(r"(\d{1,2}):(\d{2})\s*[-−]\s*(\d{1,2}):(\d{2})\s*=\s*(\d{1,2}):(\d{2})")
 
@@ -237,8 +238,8 @@ def fix_math(text: str) -> tuple[str, list[dict]]:
         if _f(b) == 0:
             return m.group(0)
         exp = _f(a) / _f(b)
-        if _close(exp, c):
-            return m.group(0)
+        if _close(exp, c) or ("." not in c and _f(c) == int(exp)):
+            return m.group(0)  # 반올림·몫("295 ÷ 60 = 4 …")은 맞는 것으로 본다
         new = _fmt_like(exp, c)
         s, e = m.span(3)
         o = m.start(0)

@@ -282,3 +282,12 @@ async def test_compare_jobs_measure_raw_model(store):
 def test_paren_after_time_expression_is_not_its_result():
     t = "4:58 − 4:35(275초) 로 23초 느려짐"
     assert guards.fix_math(t) == (t, [])
+
+
+@pytest.mark.parametrize("text", [
+    "분:초 변환: 295 ÷ 60 = 4분 55초/km",   # ⚠️ 회귀(2026-12-04 평가): 5분 55초로 망가뜨렸다
+    "308 ÷ 60 = 5 나머지 8",
+    "295 ÷ 60 = 4 …55",
+])
+def test_division_quotient_is_left_alone(text):
+    assert guards.fix_math(text) == (text, [])
