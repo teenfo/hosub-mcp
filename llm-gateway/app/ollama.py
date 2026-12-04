@@ -36,6 +36,10 @@ class GenerateResult:
     prompt_eval_count: int | None = None
     prompt_eval_duration: int | None = None
     eval_duration: int | None = None
+    # /api/chat 결과 전용 — 모델이 도구 호출을 냈으면 Ollama 형식 그대로
+    # ([{"function": {"name", "arguments": {...}}}]). /api/generate 에는 없다.
+    tool_calls: list | None = None
+    done_reason: str | None = None
 
     def metrics(self) -> dict:
         tps = None
@@ -62,6 +66,29 @@ class EmbedResult:
     embeddings: list[list[float]]
     prompt_eval_count: int | None
     duration_ms: int | None
+
+
+def _apply_options(payload: dict, options: dict | None) -> None:
+    """역할 options 를 Ollama 요청에 싣는다.
+
+    think 는 Ollama 에서 options 가 아니라 최상위 필드다. 역할 options 에 적어 두면
+    (예: coach_feedback 의 qwen3.5 에 think: false) 여기서 꺼내 올린다 — qwen3 이후
+    hybrid thinking 모델은 기본이 생각 켜짐이라, 끄지 않으면 짧은 답에도 수천 토큰을
+    생각에 쓴다(2026-10-04 실측: 같은 코칭 프롬프트 29초 → 373초).
+    """
+    opts = dict(options or {})
+    think = opts.pop("think", None)
+    if think is not None:
+        # 생각 강도 단계(qwen4·gpt-oss: "low"·"high" 등)는 문자열 그대로 넘긴다.
+        # "off"/"false" 는 끄기. 나머지는 예전처럼 참·거짓.
+        if isinstance(think, str) and think.lower() in ("low", "medium", "high", "xhigh"):
+            payload["think"] = think.lower()
+        elif isinstance(think, str) and think.lower() in ("off", "false", "no", "0"):
+            payload["think"] = False
+        else:
+            payload["think"] = bool(think)
+    if opts:
+        payload["options"] = opts
 
 
 class OllamaClient:
@@ -91,46 +118,8 @@ class OllamaClient:
         }
         if system:
             payload["system"] = system
-        # think 는 Ollama 에서 options 가 아니라 최상위 필드다. 역할 options 에 적어 두면
-        # (예: coach_feedback 의 qwen3.5 에 think: false) 여기서 꺼내 올린다 — qwen3 이후
-        # hybrid thinking 모델은 기본이 생각 켜짐이라, 끄지 않으면 짧은 답에도 수천 토큰을
-        # 생각에 쓴다(2026-10-04 실측: 같은 코칭 프롬프트 29초 → 373초).
-        opts = dict(options or {})
-        think = opts.pop("think", None)
-        if think is not None:
-            # 생각 강도 단계(qwen4·gpt-oss: "low"·"high" 등)는 문자열 그대로 넘긴다.
-            # "off"/"false" 는 끄기. 나머지는 예전처럼 참·거짓.
-            if isinstance(think, str) and think.lower() in ("low", "medium", "high", "xhigh"):
-                payload["think"] = think.lower()
-            elif isinstance(think, str) and think.lower() in ("off", "false", "no", "0"):
-                payload["think"] = False
-            else:
-                payload["think"] = bool(think)
-        if opts:
-            payload["options"] = opts
-
-        owns = client is None
-        client = client or httpx.AsyncClient(timeout=timeout)
-        try:
-            res = await client.post(
-                f"{self.base_url}/api/generate", json=payload, timeout=timeout
-            )
-            if res.status_code >= 500:
-                raise BackendError(f"백엔드 오류 HTTP {res.status_code}", retryable=True)
-            if res.status_code >= 400:
-                # 모델 없음 등 — 재시도해도 같다
-                raise BackendError(
-                    f"요청 거부 HTTP {res.status_code}: {res.text[:200]}", retryable=False
-                )
-            data = res.json()
-        except httpx.TimeoutException as exc:
-            raise BackendError(f"타임아웃: {exc}", retryable=True) from exc
-        except httpx.HTTPError as exc:
-            raise BackendError(f"연결 실패: {type(exc).__name__}: {exc}", retryable=True) from exc
-        finally:
-            if owns:
-                await client.aclose()
-
+        _apply_options(payload, options)
+        data = await self._post("/api/generate", payload, timeout=timeout, client=client)
         total = data.get("total_duration")
         return GenerateResult(
             response=data.get("response") or "",
@@ -141,6 +130,69 @@ class OllamaClient:
             prompt_eval_duration=data.get("prompt_eval_duration"),
             eval_duration=data.get("eval_duration"),
         )
+
+    async def chat(
+        self,
+        *,
+        model: str,
+        messages: list[dict],
+        tools: list | None = None,
+        options: dict | None = None,
+        timeout: int = 180,
+        client: httpx.AsyncClient | None = None,
+        keep_alive: str | None = None,
+    ) -> GenerateResult:
+        """/api/chat — 여러 턴 대화와 도구 호출(OpenAI 호환 입구가 쓴다).
+
+        messages 는 이미 Ollama 형식이어야 한다(app/openai_compat.py 가 변환).
+        """
+        payload: dict = {
+            "model": model,
+            "messages": messages,
+            "stream": False,
+            "keep_alive": keep_alive or self.keep_alive,
+        }
+        if tools:
+            payload["tools"] = tools
+        _apply_options(payload, options)
+        data = await self._post("/api/chat", payload, timeout=timeout, client=client)
+        msg = data.get("message") or {}
+        total = data.get("total_duration")
+        return GenerateResult(
+            response=msg.get("content") or "",
+            eval_count=data.get("eval_count"),
+            duration_ms=round(total / 1_000_000) if total else None,
+            load_duration=data.get("load_duration"),
+            prompt_eval_count=data.get("prompt_eval_count"),
+            prompt_eval_duration=data.get("prompt_eval_duration"),
+            eval_duration=data.get("eval_duration"),
+            tool_calls=msg.get("tool_calls") or None,
+            done_reason=data.get("done_reason"),
+        )
+
+    async def _post(self, path: str, payload: dict, *, timeout: int,
+                    client: httpx.AsyncClient | None) -> dict:
+        owns = client is None
+        client = client or httpx.AsyncClient(timeout=timeout)
+        try:
+            res = await client.post(
+                f"{self.base_url}{path}", json=payload, timeout=timeout
+            )
+            if res.status_code >= 500:
+                raise BackendError(f"백엔드 오류 HTTP {res.status_code}", retryable=True)
+            if res.status_code >= 400:
+                # 모델 없음 등 — 재시도해도 같다
+                raise BackendError(
+                    f"요청 거부 HTTP {res.status_code}: {res.text[:200]}", retryable=False
+                )
+            return res.json()
+        except httpx.TimeoutException as exc:
+            raise BackendError(f"타임아웃: {exc}", retryable=True) from exc
+        except httpx.HTTPError as exc:
+            raise BackendError(f"연결 실패: {type(exc).__name__}: {exc}", retryable=True) from exc
+        finally:
+            if owns:
+                await client.aclose()
 
     async def pull(
         self,

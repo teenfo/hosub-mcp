@@ -44,6 +44,10 @@ class ModelGuard:
     korean_script: bool = False
     verify_math: bool = False
     repair_passes: int = 2
+    # 모델에 **고정**하는 Ollama 옵션(예: num_ctx). 역할 options 보다 우선한다.
+    # num_ctx 가 요청마다 다르면 Ollama 가 모델을 다시 올린다 — 같은 모델을 쓰는
+    # 모든 역할·A/B 비교·OpenAI 호환 호출이 같은 값을 써야 한다(그래서 역할이 아니라 모델에 건다).
+    options: dict | None = None
 
 
 def is_korean(text: str) -> bool:
@@ -258,6 +262,32 @@ def fix_math(text: str) -> tuple[str, list[dict]]:
     text = _PCT_X100.sub(pct, text)
     text = _PCT_DIRECT.sub(pct, text)
     return text, fixes
+
+
+def fix_math_outside_code(text: str) -> tuple[str, list[dict]]:
+    """코드 블록(```)은 건드리지 않고 나머지 글에만 fix_math 를 건다.
+
+    OpenAI 호환 입구로 코딩 도구가 붙으면 답에 코드가 섞인다 — "a - b = c" 같은
+    코드 줄을 계산식으로 보고 고치면 안 된다.
+    """
+    parts = re.split(r"(```.*?```)", text, flags=re.S)
+    fixes: list[dict] = []
+    for i in range(0, len(parts), 2):
+        parts[i], f = fix_math(parts[i])
+        fixes.extend(f)
+    return "".join(parts), fixes
+
+
+def merge_system_messages(messages: list[dict], guard: ModelGuard | None) -> list[dict]:
+    """대화(messages)에 모델 지시문을 붙인다 — 첫 system 메시지 뒤에, 없으면 맨 앞에."""
+    if not guard or not guard.system_suffix:
+        return messages
+    out = [dict(m) for m in messages]
+    for m in out:
+        if m.get("role") == "system":
+            m["content"] = merge_system(m.get("content") or "", guard)
+            return out
+    return [{"role": "system", "content": guard.system_suffix.strip()}] + out
 
 
 def merge_system(system: str | None, guard: ModelGuard | None) -> str | None:

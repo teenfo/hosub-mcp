@@ -117,6 +117,9 @@ _ADD_COLUMNS = (
     ("jobs", "timeout_s", "INTEGER"),
     # Ollama 가 주는 load/prompt_eval/eval 세부 시간. A/B 비교의 tok/s 근거.
     ("jobs", "metrics_json", "TEXT"),
+    # OpenAI 호환 입구(/v1/chat/completions)의 대화 잡: {"messages": [...], "tools": [...]}
+    # (Ollama 형식으로 변환된 것). 있으면 스케줄러가 /api/chat 으로 돌린다.
+    ("jobs", "chat_json", "TEXT"),
 )
 
 MR_PENDING = "pending"
@@ -157,6 +160,8 @@ def _row_to_job(row: sqlite3.Row) -> dict:
         d["options"] = _loads_dict(d.pop("options_json"))
     if "metrics_json" in d:
         d["metrics"] = _loads_dict(d.pop("metrics_json"))
+    if "chat_json" in d:
+        d["chat"] = _loads_dict(d.pop("chat_json"))
     return d
 
 
@@ -214,6 +219,7 @@ class Store:
         metadata: dict | None = None,
         options: dict | None = None,
         timeout: int | None = None,
+        chat: dict | None = None,
     ) -> dict:
         """잡 하나를 큐에 넣는다.
 
@@ -226,13 +232,15 @@ class Store:
         with self._lock, self._connect() as conn:
             conn.execute(
                 "INSERT INTO jobs (id, service, role, model, lane, status, priority,"
-                " prompt, system, metadata_json, created_at, options_json, timeout_s)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " prompt, system, metadata_json, created_at, options_json, timeout_s,"
+                " chat_json)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     job_id, service, role, model, lane, QUEUED, priority,
                     prompt, system, json.dumps(metadata or {}, ensure_ascii=False), now,
                     json.dumps(options, ensure_ascii=False) if options is not None else None,
                     int(timeout) if timeout is not None else None,
+                    json.dumps(chat, ensure_ascii=False) if chat is not None else None,
                 ),
             )
         return self.get_job(job_id)

@@ -312,6 +312,36 @@ return Response.json(job);
 
 ---
 
+## 5-0. OpenAI 호환 입구 (코딩 도구·채팅 앱)
+
+OpenAI SDK 나 "Custom model API / OpenAI-compatible" 설정을 받는 도구는 코드 없이 붙는다.
+
+| 설정 항목 | 값 |
+|---|---|
+| Base URL | `https://hosub.duckdns.org/llm/v1` |
+| API protocol | OpenAI **Chat Completions** |
+| API key | 서비스 토큰 (`LLMGW_TOKEN`) |
+| Model | **역할 이름** (예: `ext_general`) — `GET /v1/models` 가 이 토큰이 쓸 수 있는 것만 준다 |
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="https://hosub.duckdns.org/llm/v1", api_key=LLMGW_TOKEN)
+r = client.chat.completions.create(model="ext_general",
+                                   messages=[{"role": "user", "content": "안녕"}])
+print(r.choices[0].message.content)
+```
+
+- **지원:** `messages`(system·user·assistant·tool), `tools`/도구 호출, `stream`(+`stream_options.include_usage`),
+  `temperature`·`top_p`·`max_tokens`·`seed`·`stop`, 이미지(`data:` URL base64 만).
+- **스트리밍은 한 번에 온다.** 게이트웨이의 모델 가드가 완성된 답을 검사·교정한 뒤 보내기
+  때문이다. 기다리는 동안 SSE 주석(`: keep-alive`)이 10초마다 와서 연결이 끊기지 않는다.
+- **같은 규칙을 탄다:** 역할 권한·분당 한도·대기열(레인)·메모리 예산·모델 가드가
+  `/v1/generate` 와 똑같이 적용된다. 내부적으로 대화 잡이 되므로 `GET /v1/jobs` 에도 보인다.
+- **대화 길이:** 모델마다 고정된 컨텍스트(qwen4 는 32K 토큰)를 넘는 앞부분은 모델이 보지 못한다.
+  `num_ctx` 는 클라이언트가 바꿀 수 없다(바뀔 때마다 맥이 모델을 다시 올린다).
+- **오류 본문은 OpenAI 모양** `{"error": {"message", "type", "code"}}` 이다
+  (401 인증, 403 권한 없는 모델, 404 모르는 모델, 413 입력 초과, 429 한도, 502 생성 실패, 504 시간 초과).
+
 ## 5-1. 임베딩 (`POST /v1/embed`)
 
 RAG·유사도·중복 제거용 벡터. **이것만 잡이 아니라 동기로 바로 돌아온다.**
