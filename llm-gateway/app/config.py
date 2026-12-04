@@ -200,8 +200,12 @@ class RoleConfig:
         roles: dict[str, Role],
         model_sizes: dict[str, float],
         mem_budget_gb: float,
+        guards: dict | None = None,
     ) -> None:
         self.backend = backend
+        # 모델 이름 접두사 → ModelGuard (app/guards.py). 역할이 아니라 **모델**의 버릇이라
+        # 그 모델을 쓰는 모든 역할에 걸린다.
+        self._guards = dict(guards or {})
         # YAML 원본(불변) / 오버라이드 / 유효값. 조회는 전부 _roles 만 본다.
         self._base: dict[str, Role] = dict(roles)
         self._overrides: dict[str, dict] = {}
@@ -214,6 +218,15 @@ class RoleConfig:
 
     def role(self, name: str) -> Role | None:
         return self._roles.get(name)
+
+    def guard_for(self, model: str):
+        """가장 긴 접두사가 맞는 가드("qwen4" 는 "qwen4:35b-a3b" 에 걸린다)."""
+        best = None
+        for prefix, guard in self._guards.items():
+            if model == prefix or model.startswith(prefix):
+                if best is None or len(prefix) > len(best[0]):
+                    best = (prefix, guard)
+        return best[1] if best else None
 
     @property
     def role_names(self) -> list[str]:
@@ -473,7 +486,33 @@ class RoleConfig:
             _resolve_env(raw.get("mem_budget_gb"))
             or os.environ.get("MEM_BUDGET_GB", 40)
         )
-        return cls(backend=backend, roles=roles, model_sizes=sizes, mem_budget_gb=budget)
+        guards = _parse_guards(raw.get("model_guards"))
+        return cls(backend=backend, roles=roles, model_sizes=sizes, mem_budget_gb=budget,
+                   guards=guards)
+
+
+def _parse_guards(node) -> dict:
+    from .guards import ModelGuard
+
+    if node is None:
+        return {}
+    if not isinstance(node, dict):
+        raise ConfigError("model_guards 는 매핑이어야 합니다")
+    allowed = {"system_suffix", "korean_script", "verify_math", "repair_passes"}
+    out = {}
+    for prefix, cfg in node.items():
+        if not isinstance(cfg, dict):
+            raise ConfigError(f"model_guards.{prefix} 는 매핑이어야 합니다")
+        unknown = set(cfg) - allowed
+        if unknown:
+            raise ConfigError(f"model_guards.{prefix} 알 수 없는 키: {sorted(unknown)}")
+        out[str(prefix)] = ModelGuard(
+            system_suffix=cfg.get("system_suffix"),
+            korean_script=bool(cfg.get("korean_script", False)),
+            verify_math=bool(cfg.get("verify_math", False)),
+            repair_passes=max(0, min(int(cfg.get("repair_passes", 2)), 3)),
+        )
+    return out
 
 
 # --------------------------------------------------------------------------

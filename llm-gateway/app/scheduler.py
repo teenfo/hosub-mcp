@@ -25,6 +25,7 @@ import time
 
 from .config import RoleConfig, model_matches
 from .notify import SlackNotifier
+from . import guards
 from .ollama import BackendError, OllamaClient
 from .store import (
     FAILED,
@@ -450,11 +451,13 @@ class Scheduler:
         # A/B 비교 잡은 모델을 오래 붙잡아 두면 안 된다 — 21GB 두 개를 기본
         # keep_alive(10분)로 잡아 두면 그동안 맥 전체가 느려진다.
         keep_alive = (job.get("metadata") or {}).get("keep_alive")
+        # 모델 버릇 가드(app/guards.py). A/B 비교는 모델 날것을 재야 하므로 끈다.
+        guard = None if job["role"] == "_compare" else self.roles.guard_for(model)
         try:
             result = await self.client.generate(
                 model=model,
                 prompt=job["prompt"],
-                system=job["system"],
+                system=guards.merge_system(job["system"], guard),
                 options=options,
                 timeout=timeout,
                 keep_alive=keep_alive,
@@ -465,7 +468,13 @@ class Scheduler:
             await self._handle_failure(job, BackendError(str(exc), retryable=False))
         else:
             metrics = result.metrics() if hasattr(result, "metrics") else None
-            self.store.finish(job["id"], status=SUCCEEDED, response=result.response,
+            response = result.response
+            if guard is not None:
+                response, guard_info = await self._apply_guard(
+                    guard, model, response, timeout=timeout, keep_alive=keep_alive)
+                if guard_info:
+                    metrics = {**(metrics or {}), "guard": guard_info}
+            self.store.finish(job["id"], status=SUCCEEDED, response=response,
                               metrics=metrics)
             self.store.record_usage(
                 service=job["service"], role=job["role"], model=model,
@@ -476,6 +485,48 @@ class Scheduler:
             self._notify(job["id"])
         finally:
             self._running.pop(lane, None)
+
+    async def _apply_guard(self, guard, model: str, text: str, *, timeout: int,
+                           keep_alive: str | None) -> tuple[str, dict | None]:
+        """출력 검사·교정. 교정이 실패해도 원래 답을 잃지 않는다(잡은 성공으로 끝난다)."""
+        info: dict = {}
+        text = text or ""
+        if guard.korean_script and guards.is_korean(text) and guards.foreign_chars(text):
+            info["foreign_before"] = guards.foreign_chars(text)[:40]
+            was_json = guards._json_ok(text)
+            cur, passes = text, 0
+            for _ in range(guard.repair_passes):
+                if not guards.foreign_chars(cur):
+                    break
+                try:
+                    fixed = await self.client.generate(
+                        model=model, prompt=cur, system=guards.REPAIR_SYSTEM,
+                        options={"temperature": 0, "seed": 0, "think": False},
+                        timeout=timeout, keep_alive=keep_alive,
+                    )
+                except Exception as exc:  # 교정 실패 → 아래 지우기로 넘어간다
+                    info["repair_error"] = str(exc)[:200]
+                    break
+                passes += 1
+                cand = (fixed.response or "")
+                # 안전장치: 내용이 크게 달라지거나(길이 ±30%) JSON 이 깨지면 교정본을 버린다
+                ratio = len(cand) / max(1, len(cur))
+                if not cand.strip() or not 0.7 <= ratio <= 1.3 or (was_json and not guards._json_ok(cand)):
+                    info["repair_rejected"] = round(ratio, 2)
+                    break
+                cur = cand
+            if guards.foreign_chars(cur):
+                info["stripped"] = guards.foreign_chars(cur)[:40]
+                cur = guards.strip_foreign(cur)
+            info["repair_passes"] = passes
+            text = cur
+            log.info("가드: %s 외국 문자 교정 %s", model, info)
+        if guard.verify_math:
+            text, fixes = guards.fix_math(text)
+            if fixes:
+                info["math_fixes"] = fixes[:10]
+                log.info("가드: %s 계산 바로잡음 %s", model, fixes[:3])
+        return text, (info or None)
 
     async def _handle_failure(self, job: dict, exc: BackendError) -> None:
         # attempts 는 claim 에서 이미 +1 된 값이라 **최초 실행을 포함**한다.
