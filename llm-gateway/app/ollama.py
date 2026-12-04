@@ -98,7 +98,14 @@ class OllamaClient:
         opts = dict(options or {})
         think = opts.pop("think", None)
         if think is not None:
-            payload["think"] = bool(think)
+            # 생각 강도 단계(qwen4·gpt-oss: "low"·"high" 등)는 문자열 그대로 넘긴다.
+            # "off"/"false" 는 끄기. 나머지는 예전처럼 참·거짓.
+            if isinstance(think, str) and think.lower() in ("low", "medium", "high", "xhigh"):
+                payload["think"] = think.lower()
+            elif isinstance(think, str) and think.lower() in ("off", "false", "no", "0"):
+                payload["think"] = False
+            else:
+                payload["think"] = bool(think)
         if opts:
             payload["options"] = opts
 
