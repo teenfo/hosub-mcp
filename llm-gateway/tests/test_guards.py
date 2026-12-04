@@ -80,6 +80,29 @@ def test_time_conversion_fixed_and_propagated(text, expected):
     assert fixes[0]["kind"] == "time"
 
 
+def test_time_arithmetic_is_read_as_whole_expression():
+    """⚠️ 회귀(2026-12-04 평가): 맞는 식 "4분 58초 − 4분 35초 = 23초" 의 뒷부분만 떼어
+    "4분 35초 = 23초" 로 읽고 275 로 망가뜨렸다 — 식 전체를 계산해야 한다."""
+    ok = "차이가 23초(4분 58초 − 4분 35초 = 23초)로 안정적"
+    assert guards.fix_math(ok) == (ok, [])
+    assert guards.fix_math("4:35 − 4:58 = 23초 느려짐")[1] == []  # 차이를 절댓값으로 쓴 경우
+    # 실측: 합계가 틀렸고(894 → 834) 그 값으로 평균까지 틀렸다
+    out, fixes = guards.fix_math("평균(4분 35초 + 4분 58초 + 5분 21초 = 834초 ÷ 3 = **278초**)보다")
+    assert out == "평균(4분 35초 + 4분 58초 + 5분 21초 = 894초 ÷ 3 = **298초**)보다"
+    assert fixes[0]["kind"] == "time_sum"
+    assert guards.fix_math("5:21 − 4:35 = 36초")[0] == "5:21 − 4:35 = 46초"
+    assert guards.fix_math("300 − 4분 35초 = 25초")[1] == []  # 앞에 연산자 → 더 큰 식의 일부라 건너뜀
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("894 ÷ 3 = 278", "894 ÷ 3 = 298"),
+    ("100 ÷ 3 = 33.3", "100 ÷ 3 = 33.3"),   # 반올림 표기는 맞음
+    ("100 ÷ 3 = 33", "100 ÷ 3 = 33"),
+])
+def test_plain_division(text, expected):
+    assert guards.fix_math(text)[0] == expected
+
+
 @pytest.mark.parametrize("text", [
     "평균 페이스 5:12/km = 312초, 5:03/km = 303초",  # 맞는 변환
     "1시간 5분 = 3900초",                           # 시간 단위가 앞에 붙은 경우는 건너뜀
@@ -254,3 +277,8 @@ async def test_compare_jobs_measure_raw_model(store):
     job = await _run_one(store, roles, fake, role="_compare")
     assert "体能" in job["response"] and "= 10%" in job["response"]
     assert len(fake.calls) == 1 and fake.systems[0] == "너는 코치다."
+
+
+def test_paren_after_time_expression_is_not_its_result():
+    t = "4:58 − 4:35(275초) 로 23초 느려짐"
+    assert guards.fix_math(t) == (t, [])
