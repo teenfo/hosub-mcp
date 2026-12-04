@@ -11,7 +11,10 @@ Qwen4(2026-12) 실측(2026-12-04, 같은 질문 5회 × 4가지 방법):
     (4:35 → 5:21 을 "10% 느림" — 실제 16.7%). 계산식을 적게 하면 대체로 맞았다.
     → 지시문으로 계산식을 적게 하고, 적힌 식(÷·/·−·분:초 뺄셈)을 **다시 계산해 결과를 바로잡는다.**
     검증(18건)에서 4분 5초를 265초로 잘못 바꿔 45초·20.5% 로 번진 사례가 나왔다
-    → 시간→초 변환("4분 5초 = 245초", "5:21(321초)")도 검사하고, 틀린 값을 쓴 뒤 식까지 함께 맞춘다.
+    → 시간→초 변환("4분 5초 = 245초", "5:21(321초)")과 시간끼리의 합·차("4:35 + 4:58 + 5:21 = 894초"),
+      나눗셈("894 ÷ 3 = 298")도 검사하고, 고친 값을 쓴 뒤 식까지 함께 맞춘다.
+    ⚠️ 시간 식은 반드시 식 전체로 계산한다 — 뒷부분만 떼어 "4분 35초 = 23초" 로 읽으면
+      맞는 뺄셈을 망가뜨린다(평가 중 실제로 나온 오탐).
 
 설정은 roles.yaml 의 model_guards (모델 이름 접두사별). 적용 위치는 scheduler._run.
 """
@@ -110,15 +113,20 @@ _PCT_DIRECT = re.compile(
 )
 # A − B = C (정수·소수)
 _SUB = re.compile(rf"(?<![\d.,:])({_NUM})\s*[-−]\s*({_NUM})\s*=\s*({_NUM})(?![\d:])")
+# A ÷ B = C   (비율이 아닌 나눗셈: 평균 등. "894초 ÷ 3 = 298초")
+_DIV = re.compile(rf"(?<![\d.,:])({_NUM})\s*초?\s*[÷]\s*({_NUM})\s*=\s*\**\s*(?:약\s*)?({_NUM})(?![\d.,:]|\s*%)")
 # m:ss − m:ss = m:ss  (분:초 뺄셈)
 _SUB_TIME = re.compile(r"(\d{1,2}):(\d{2})\s*[-−]\s*(\d{1,2}):(\d{2})\s*=\s*(\d{1,2}):(\d{2})")
 
 
-# 시간 → 초 변환: "4:05 = 245초", "4분 5초 = 245초", "3분 40초(220초)", "5:12/km ≈ 312초"
-# (화살표 "→" 는 기록 변화 표기라 제외. "1시간 5분 = …" 처럼 시간 단위가 앞에 붙으면 건너뛴다.)
+# 시간 → 초: 변환("4:05 = 245초", "3분 40초(220초)", "5:12/km ≈ 312초")과
+# 시간끼리 더하고 뺀 식("4분 58초 − 4분 35초 = 23초", "4:35 + 4:58 + 5:21 = 894초")을 식 전체로 계산한다.
+# 화살표 "→" 는 기록 변화 표기라 제외. 앞에 연산자나 "시간" 이 붙으면(더 큰 식의 일부) 건너뛴다.
+_T = r"(?:\d{1,2}:\d{2}|\d{1,3}\s*분(?:\s*\d{1,2}\s*초)?)"
+_T_PARTS = re.compile(r"([+\-−]?)\s*(?:(\d{1,2}):(\d{2})|(\d{1,3})\s*분(?:\s*(\d{1,2})\s*초)?)")
 _TIME_CONV = re.compile(
-    r"(?<![\d:.])(?:(\d{1,2}):(\d{2})|(\d{1,3})\s*분(?:\s*(\d{1,2})\s*초)?)(\s*/\s*km)?"
-    r"\s*(?:[=≈]\s*(?:약\s*)?(\d{2,5})\s*초|\(\s*(?:약\s*)?(\d{2,5})\s*초\s*\))"
+    rf"(?<![\d:.])({_T}(?:\s*/\s*km)?(?:\s*[+\-−]\s*{_T})*)"
+    r"\s*(?:[=≈]\s*(?:약\s*)?(\d{1,5})\s*초|\(\s*(?:약\s*)?(\d{1,5})\s*초\s*\))"
 )
 _OPERAND_AFTER = r"(?=\s*[-−÷/×*xX]\s*\d)"   # 숫자 뒤에 연산자가 오는 자리
 _OPERAND_BEFORE = r"([-−÷/×*]\s*)"           # 연산자 뒤의 숫자 자리
@@ -139,18 +147,24 @@ def fix_time_conversions(text: str) -> tuple[str, list[dict]]:
 
     def conv(m: re.Match) -> str:
         before = m.string[max(0, m.start() - 4):m.start()]
-        if "시간" in before:
+        if "시간" in before or before.rstrip()[-1:] in tuple("+-−×÷/*"):
             return m.group(0)
-        if m.group(1) is not None:
-            secs = int(m.group(1)) * 60 + int(m.group(2))
-        else:
-            secs = int(m.group(3)) * 60 + int(m.group(4) or 0)
-        idx = 6 if m.group(6) is not None else 7
+        total, n = 0, 0
+        for sign, mm, ss, mi, se in _T_PARTS.findall(m.group(1)):
+            v = int(mm) * 60 + int(ss) if mm else int(mi) * 60 + int(se or 0)
+            total += -v if sign in ("-", "−") else v
+            n += 1
+        idx = 2 if m.group(2) is not None else 3
+        if idx == 3 and n > 1:
+            return m.group(0)  # "4:58 − 4:35(275초)" — 괄호는 마지막 항의 변환이지 식 결과가 아니다
         stated = m.group(idx)
-        if int(stated) == secs:
+        if int(stated) == total or (total < 0 and int(stated) == -total):
+            return m.group(0)  # 맞음(차이를 절댓값으로 쓴 경우 포함)
+        if total < 0:
             return m.group(0)
+        secs = total
         fixes.append({"expr": m.group(0).strip(), "stated": stated, "correct": str(secs),
-                      "kind": "time"})
+                      "kind": "time" if n == 1 else "time_sum"})
         s, e = m.span(idx)
         o = m.start(0)
         return m.group(0)[: s - o] + str(secs) + m.group(0)[e - o:]
@@ -218,8 +232,23 @@ def fix_math(text: str) -> tuple[str, list[dict]]:
         o = m.start(0)
         return m.group(0)[: s - o] + new + m.group(0)[e - o:]
 
+    def div(m: re.Match) -> str:
+        a, b, c = m.group(1), m.group(2), m.group(3)
+        if _f(b) == 0:
+            return m.group(0)
+        exp = _f(a) / _f(b)
+        if _close(exp, c):
+            return m.group(0)
+        new = _fmt_like(exp, c)
+        s, e = m.span(3)
+        o = m.start(0)
+        out = m.group(0)[: s - o] + new + m.group(0)[e - o:]
+        fixes.append({"expr": m.group(0).strip(), "stated": c, "correct": new, "_after": out})
+        return out
+
     text = _SUB_TIME.sub(sub_time, text)
     text = _SUB.sub(sub, text)
+    text = _DIV.sub(div, text)
     for f in fixes:
         after = f.pop("_after", None)
         if after and after in text:  # 고친 뺄셈 결과가 뒤 식(예: "(45 ÷ 220)")에 쓰였으면 맞춘다
