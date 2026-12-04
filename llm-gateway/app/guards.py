@@ -10,6 +10,8 @@ Qwen4(2026-12) 실측(2026-12-04, 같은 질문 5회 × 4가지 방법):
   - 수치는 대부분 맞았지만 **분:초 기록으로 비율을 낼 때** 반복해서 틀렸다
     (4:35 → 5:21 을 "10% 느림" — 실제 16.7%). 계산식을 적게 하면 대체로 맞았다.
     → 지시문으로 계산식을 적게 하고, 적힌 식(÷·/·−·분:초 뺄셈)을 **다시 계산해 결과를 바로잡는다.**
+    검증(18건)에서 4분 5초를 265초로 잘못 바꿔 45초·20.5% 로 번진 사례가 나왔다
+    → 시간→초 변환("4분 5초 = 245초", "5:21(321초)")도 검사하고, 틀린 값을 쓴 뒤 식까지 함께 맞춘다.
 
 설정은 roles.yaml 의 model_guards (모델 이름 접두사별). 적용 위치는 scheduler._run.
 """
@@ -112,9 +114,60 @@ _SUB = re.compile(rf"(?<![\d.,:])({_NUM})\s*[-−]\s*({_NUM})\s*=\s*({_NUM})(?![
 _SUB_TIME = re.compile(r"(\d{1,2}):(\d{2})\s*[-−]\s*(\d{1,2}):(\d{2})\s*=\s*(\d{1,2}):(\d{2})")
 
 
-def fix_math(text: str) -> tuple[str, list[dict]]:
-    """적힌 계산식을 다시 계산해 틀린 결과만 바꾼다. 식이 없는 숫자는 건드리지 않는다."""
+# 시간 → 초 변환: "4:05 = 245초", "4분 5초 = 245초", "3분 40초(220초)", "5:12/km ≈ 312초"
+# (화살표 "→" 는 기록 변화 표기라 제외. "1시간 5분 = …" 처럼 시간 단위가 앞에 붙으면 건너뛴다.)
+_TIME_CONV = re.compile(
+    r"(?<![\d:.])(?:(\d{1,2}):(\d{2})|(\d{1,3})\s*분(?:\s*(\d{1,2})\s*초)?)(\s*/\s*km)?"
+    r"\s*(?:[=≈]\s*(?:약\s*)?(\d{2,5})\s*초|\(\s*(?:약\s*)?(\d{2,5})\s*초\s*\))"
+)
+_OPERAND_AFTER = r"(?=\s*[-−÷/×*xX]\s*\d)"   # 숫자 뒤에 연산자가 오는 자리
+_OPERAND_BEFORE = r"([-−÷/×*]\s*)"           # 연산자 뒤의 숫자 자리
+
+
+def _propagate(text: str, wrong: str, right: str, start: int = 0) -> str:
+    """틀린 값이 뒤의 계산식에 피연산자로 다시 쓰였으면 맞는 값으로 바꾼다(식 안에서만)."""
+    head, tail = text[:start], text[start:]
+    w = re.escape(wrong)
+    tail = re.sub(rf"(?<![\d.,:]){w}(?![\d.,:]){_OPERAND_AFTER}", right, tail)
+    tail = re.sub(rf"{_OPERAND_BEFORE}{w}(?![\d.,:%])", lambda m: m.group(1) + right, tail)
+    return head + tail
+
+
+def fix_time_conversions(text: str) -> tuple[str, list[dict]]:
+    """시간을 초로 바꾼 값이 틀렸으면 고치고, 그 틀린 초 값을 쓴 뒤의 계산식도 맞춘다."""
     fixes: list[dict] = []
+
+    def conv(m: re.Match) -> str:
+        before = m.string[max(0, m.start() - 4):m.start()]
+        if "시간" in before:
+            return m.group(0)
+        if m.group(1) is not None:
+            secs = int(m.group(1)) * 60 + int(m.group(2))
+        else:
+            secs = int(m.group(3)) * 60 + int(m.group(4) or 0)
+        idx = 6 if m.group(6) is not None else 7
+        stated = m.group(idx)
+        if int(stated) == secs:
+            return m.group(0)
+        fixes.append({"expr": m.group(0).strip(), "stated": stated, "correct": str(secs),
+                      "kind": "time"})
+        s, e = m.span(idx)
+        o = m.start(0)
+        return m.group(0)[: s - o] + str(secs) + m.group(0)[e - o:]
+
+    text = _TIME_CONV.sub(conv, text)
+    for f in fixes:
+        text = _propagate(text, f["stated"], f["correct"])
+    return text, fixes
+
+
+def fix_math(text: str) -> tuple[str, list[dict]]:
+    """적힌 계산식을 다시 계산해 틀린 결과만 바꾼다. 식이 없는 숫자는 건드리지 않는다.
+
+    순서: 시간→초 변환 → 뺄셈(분:초·숫자) → 비율. 앞 단계에서 고친 값이 뒤 식의
+    피연산자로 쓰였으면 함께 바꿔, 틀린 중간값이 비율까지 번지지 않게 한다.
+    """
+    text, fixes = fix_time_conversions(text)
 
     def pct(m: re.Match) -> str:
         a, b, v = m.group(1), m.group(2), m.group(3)
@@ -135,10 +188,11 @@ def fix_math(text: str) -> tuple[str, list[dict]]:
         if abs(exp - _f(c)) < 1e-6:
             return m.group(0)
         new = _fmt_like(exp, c)
-        fixes.append({"expr": m.group(0).strip(), "stated": c, "correct": new})
         s, e = m.span(3)
         o = m.start(0)
-        return m.group(0)[: s - o] + new + m.group(0)[e - o:]
+        out = m.group(0)[: s - o] + new + m.group(0)[e - o:]
+        fixes.append({"expr": m.group(0).strip(), "stated": c, "correct": new, "_after": out})
+        return out
 
     def sub_time(m: re.Match) -> str:
         g = [int(x) for x in m.groups()]
@@ -164,11 +218,15 @@ def fix_math(text: str) -> tuple[str, list[dict]]:
         o = m.start(0)
         return m.group(0)[: s - o] + new + m.group(0)[e - o:]
 
+    text = _SUB_TIME.sub(sub_time, text)
+    text = _SUB.sub(sub, text)
+    for f in fixes:
+        after = f.pop("_after", None)
+        if after and after in text:  # 고친 뺄셈 결과가 뒤 식(예: "(45 ÷ 220)")에 쓰였으면 맞춘다
+            text = _propagate(text, f["stated"], f["correct"], text.index(after) + len(after))
     text = _PCT_DIFF.sub(pct_diff, text)
     text = _PCT_X100.sub(pct, text)
     text = _PCT_DIRECT.sub(pct, text)
-    text = _SUB_TIME.sub(sub_time, text)
-    text = _SUB.sub(sub, text)
     return text, fixes
 
 

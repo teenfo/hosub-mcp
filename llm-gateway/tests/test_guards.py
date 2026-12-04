@@ -66,6 +66,36 @@ def test_fix_math(text, expected, fixed):
     assert bool(fixes) is fixed
 
 
+@pytest.mark.parametrize("text,expected", [
+    # 실측(2026-12-04 검증): 4분 5초를 265초로 바꿔 45초·20.5% 로 번졌다 — 고리 전체를 바로잡는다
+    ("슬레드 풀(4분 5초 = 265초): 265 − 220 = 45초, (45 ÷ 220) × 100 = 약 20.5% 차이",
+     "슬레드 풀(4분 5초 = 245초): 245 − 220 = 25초, (25 ÷ 220) × 100 = 약 11.4% 차이"),
+    ("4:35(275초) → 5:21(331초): 331 − 275 = 56초",
+     "4:35(275초) → 5:21(321초): 321 − 275 = 46초"),
+    ("4분 = 250초", "4분 = 240초"),
+])
+def test_time_conversion_fixed_and_propagated(text, expected):
+    out, fixes = guards.fix_math(text)
+    assert out == expected
+    assert fixes[0]["kind"] == "time"
+
+
+@pytest.mark.parametrize("text", [
+    "평균 페이스 5:12/km = 312초, 5:03/km = 303초",  # 맞는 변환
+    "1시간 5분 = 3900초",                           # 시간 단위가 앞에 붙은 경우는 건너뜀
+    "4:35 → 5:21 로 46초 느려짐",                    # 화살표는 기록 변화 표기
+    "세트당 5분(30초 휴식 포함)",                     # 괄호 안이 변환이 아님
+    "기록 1:05:30 = 3930초",                         # 시:분:초 는 다루지 않음
+])
+def test_time_conversion_leaves_other_text(text):
+    assert guards.fix_math(text) == (text, [])
+
+
+def test_propagation_only_touches_operands():
+    out, _ = guards.fix_math("4분 5초 = 265초. 참가자 265명, 265 − 220 = 45")
+    assert "참가자 265명" in out and "245 − 220 = 25" in out
+
+
 def test_merge_system():
     g = guards.ModelGuard(system_suffix="[규칙] 한글로만")
     assert guards.merge_system("너는 코치다.", g) == "너는 코치다.\n\n[규칙] 한글로만"
