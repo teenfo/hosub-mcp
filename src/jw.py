@@ -147,6 +147,32 @@ def video_segments(video_id: int, q: str = "", *,
                  client_factory=client_factory)
 
 
+def illustration_image(illus_id: int, *, client_factory=httpx.Client) -> dict:
+    """삽화 그림 바이트(스펙 12절). 휴대폰에서 wol.jw.org 그림이 바로 안 열려 서버를 거친다.
+
+    성공: {"status": "ok", "content": bytes, "content_type": "image/..."}.
+    JSON 이 아니라 바이트라 _call 을 쓰지 않는다. 이미지가 아니면 오류로 본다.
+    """
+    try:
+        iid = int(illus_id)
+    except (TypeError, ValueError):
+        return {"status": "error", "error": "id 는 정수입니다."}
+    token = _token()
+    if not token:
+        return _unconfigured()
+    try:
+        with client_factory(timeout=20) as client:
+            res = client.request("GET", f"{base_url()}/api/dash/illustrations/{iid}/image",
+                                 json=None, headers={"X-Internal-Token": token})
+            ctype = res.headers.get("content-type", "") if hasattr(res, "headers") else ""
+            if res.status_code >= 400 or not ctype.startswith("image/"):
+                return {"status": "error", "http_status": res.status_code,
+                        "error": (res.text or "")[:200]}
+            return {"status": "ok", "content": res.content, "content_type": ctype}
+    except Exception as exc:  # noqa: BLE001 — 별개 프로세스라 꺼져 있을 수 있다
+        return {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+
+
 def set_user_status(user_id: str, status: str, *,
                     client_factory=httpx.Client) -> dict:
     """사용자 승인·비활성화. 이 API 의 **유일한 변경 작업**이다.
