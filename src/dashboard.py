@@ -481,6 +481,26 @@ def build_routes(ctx: AppContext, password: str) -> list[Route]:
             limit = 50
         return JSONResponse(await run_in_threadpool(jw.calls, limit))
 
+    # 색인 목록(조회 전용) — 삽화·동영상 색인을 넘겨 보는 "JW 색인" 화면용.
+    async def api_jw_illustrations(request):
+        if (d := _require_auth_json(request)):
+            return d
+        return JSONResponse(await run_in_threadpool(
+            jw.illustrations, dict(request.query_params)))
+
+    async def api_jw_videos(request):
+        if (d := _require_auth_json(request)):
+            return d
+        return JSONResponse(await run_in_threadpool(
+            jw.videos, dict(request.query_params)))
+
+    async def api_jw_video_segments(request):
+        if (d := _require_auth_json(request)):
+            return d
+        return JSONResponse(await run_in_threadpool(
+            jw.video_segments, request.path_params["vid"],
+            request.query_params.get("q", "")))
+
     async def api_jw_user_status(request):
         """사용자 승인·비활성화 — 조회 전용 대시보드의 두 번째 의도된 예외.
 
@@ -889,6 +909,9 @@ def build_routes(ctx: AppContext, password: str) -> list[Route]:
         Route("/api/jw/users", api_jw_users),
         Route("/api/jw/usage", api_jw_usage),
         Route("/api/jw/calls", api_jw_calls),
+        Route("/api/jw/illustrations", api_jw_illustrations),
+        Route("/api/jw/videos", api_jw_videos),
+        Route("/api/jw/videos/{vid:int}/segments", api_jw_video_segments),
         Route("/api/jw/users/status", api_jw_user_status, methods=["POST"]),
         Route("/api/vod", api_vod),
         Route("/api/vod/upload", api_vod_upload, methods=["POST"]),

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import re
+from urllib.parse import urlencode
 
 import httpx
 
@@ -106,6 +107,44 @@ def calls(limit: int = 50, *, client_factory=httpx.Client) -> dict:
     """최근 도구 호출 로그. 도구 인자는 기록되지 않는다(스펙 6절)."""
     limit = max(1, min(int(limit or 50), 500))
     return _call("GET", f"/calls?limit={limit}", client_factory=client_factory)
+
+
+# --- 색인 목록 (조회 전용, 스펙 12절) ---
+#
+# 대시보드에서 삽화·동영상 색인을 넘겨 보는 화면용(사용자 요청 2026-12-06).
+# 질의 값은 사용자가 입력한 검색어라 그대로 URL 에 붙이지 않고 urlencode 한다.
+_LIST_KEYS_ILLUS = ("q", "tag", "person", "pub", "issue", "page", "size")
+_LIST_KEYS_VIDEO = ("q", "source", "experience", "page", "size")
+
+
+def _query(params: dict, keys: tuple[str, ...]) -> str:
+    picked = {k: str(params[k])[:200] for k in keys
+              if params.get(k) not in (None, "")}
+    return ("?" + urlencode(picked)) if picked else ""
+
+
+def illustrations(params: dict | None = None, *,
+                  client_factory=httpx.Client) -> dict:
+    """삽화 색인 목록 — 최신순 쪽 단위 + 선택지(facets)."""
+    return _call("GET", "/illustrations" + _query(params or {}, _LIST_KEYS_ILLUS),
+                 client_factory=client_factory)
+
+
+def videos(params: dict | None = None, *, client_factory=httpx.Client) -> dict:
+    """동영상 색인 목록 — 최신순 쪽 단위 + 분류 선택지."""
+    return _call("GET", "/videos" + _query(params or {}, _LIST_KEYS_VIDEO),
+                 client_factory=client_factory)
+
+
+def video_segments(video_id: int, q: str = "", *,
+                   client_factory=httpx.Client) -> dict:
+    """동영상 한 편의 구간(요약·시각·경험담). id 는 정수만 받는다."""
+    try:
+        vid = int(video_id)
+    except (TypeError, ValueError):
+        return {"status": "error", "error": "id 는 정수입니다."}
+    return _call("GET", f"/videos/{vid}/segments" + _query({"q": q}, ("q",)),
+                 client_factory=client_factory)
 
 
 def set_user_status(user_id: str, status: str, *,
