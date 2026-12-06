@@ -103,24 +103,10 @@ roles:
   # jw-mcp 출판물 삽화·동영상 자막 색인 보강 (services.yaml jwmcp, 2026-12-06).
   # 그림 설명·자막 구간마다 요약·주제어를 JSON 으로 만드는 대량 반복 작업이라 batch 레인,
   # 낮은 온도. general 과 분리해 둔다 — 색인 품질을 이 역할 하나로 조정하려고.
+  # 2026-12-06 qwen4 → gemma4:26b: 20건 비교에서 qwen4 는 25% 가 한자·영어를 섞었고
+  # gemma4 는 0%(qwen3.5 도 0% 지만 그림당 30초로 gemma 19초보다 느림). JSON 성공은 모두 100%.
   jw_index:
-    model: qwen4:35b-a3b
-    lane: batch
-    timeout: 300
-    system: "너는 여호와의 증인 출판물의 삽화와 동영상 자막을 색인하는 도우미다. 주어진 글만 근거로 삼고 없는 내용을 지어내지 않는다. 반드시 JSON 하나만 출력한다."
-    options: { temperature: 0.2, think: false }
-
-  # jw_index 모델 비교용 (2026-12-06) — qwen4 가 한국어 요약에 한자·영어를 섞는 문제(첫 생성 16%)
-  # 때문에 같은 지시문으로 다른 모델을 재 본다. 비교가 끝나면 jw_index 의 model 만 바꾸고 이 둘은 지운다.
-  jw_index_gemma:
     model: gemma4:26b
-    lane: batch
-    timeout: 300
-    system: "너는 여호와의 증인 출판물의 삽화와 동영상 자막을 색인하는 도우미다. 주어진 글만 근거로 삼고 없는 내용을 지어내지 않는다. 반드시 JSON 하나만 출력한다."
-    options: { temperature: 0.2, think: false }
-
-  jw_index_q35:
-    model: qwen3.5:27b
     lane: batch
     timeout: 300
     system: "너는 여호와의 증인 출판물의 삽화와 동영상 자막을 색인하는 도우미다. 주어진 글만 근거로 삼고 없는 내용을 지어내지 않는다. 반드시 JSON 하나만 출력한다."
