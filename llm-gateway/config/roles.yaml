@@ -133,7 +133,8 @@ roles:
     model: qwen4:35b-a3b   # 2026-12-04 qwen2.5:32b → qwen4
     lane: batch
     timeout: 300
-    options: { think: false }
+    # 온도 0.4: roxlogy 코칭 품질 개선(2026-10-04)으로 대시보드에서 걸었던 값을 여기로 옮겼다
+    options: { temperature: 0.4, think: false }
 
   # ---------- 임베딩 (kind: embed — 잡 큐를 타지 않고 동기 처리) ----------
   # 모델이 작아야 한다(1.2GB). 큐 밖에서 도므로 메모리 예산 가드를 우회한다.
