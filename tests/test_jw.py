@@ -193,3 +193,41 @@ def test_every_public_function_returns_a_dict_never_raises():
     ):
         out = call()
         assert isinstance(out, dict) and out["status"] == "error"
+
+
+# --- 색인 목록 (스펙 12절) ---
+
+def test_삽화_목록은_허용된_질의만_인코딩해_보낸다():
+    FakeClient.payload = {"ok": True, "items": [], "total": 0}
+    r = jw.illustrations({"q": "기도 & 가족", "tag": "청소년", "evil": "x", "page": "2", "pub": ""},
+                         client_factory=FakeClient)
+    assert r["status"] == "ok"
+    method, url, _, headers = FakeClient.calls[-1]
+    assert method == "GET"
+    assert url.endswith("/api/dash/illustrations?q=%EA%B8%B0%EB%8F%84+%26+%EA%B0%80%EC%A1%B1"
+                        "&tag=%EC%B2%AD%EC%86%8C%EB%85%84&page=2")
+    assert "evil" not in url
+    assert headers["X-Internal-Token"] == TOKEN
+
+
+def test_동영상_목록과_구간():
+    jw.videos({"source": "monthly", "experience": "1"}, client_factory=FakeClient)
+    assert FakeClient.calls[-1][1].endswith("/api/dash/videos?source=monthly&experience=1")
+    jw.video_segments(7, "박해", client_factory=FakeClient)
+    assert FakeClient.calls[-1][1].endswith("/api/dash/videos/7/segments?q=%EB%B0%95%ED%95%B4")
+
+
+def test_구간_id_가_정수가_아니면_요청하지_않는다():
+    r = jw.video_segments("1/../users", client_factory=FakeClient)
+    assert r["status"] == "error"
+    assert FakeClient.calls == []
+
+
+def test_색인_목록도_jw_mcp_가_꺼져_있으면_안내로_바뀐다():
+    FakeClient.raise_on_call = ConnectionError("refused")
+    try:
+        r = jw.illustrations({}, client_factory=FakeClient)
+    finally:
+        FakeClient.raise_on_call = None
+    assert r["status"] == "error"
+    assert "jw-mcp" in r["hint"]

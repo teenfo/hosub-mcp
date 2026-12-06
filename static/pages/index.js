@@ -12,10 +12,11 @@ import tnmSettings from "./tnm-settings.js";
 import llm from "./llm.js";
 import llmModels from "./llm-models.js";
 import jw from "./jw.js";
+import jwIndex from "./jw-index.js";
 import briefing from "./briefing.js";
 import weather from "./weather.js";
 import docker from "./docker.js";
 import vod from "./vod.js";
 
 export const PAGES = [dashboard, trading, scout, rules, backtest, journal,
-  tnm, tnmSettings, llm, llmModels, jw, vod, briefing, weather, docker];
+  tnm, tnmSettings, llm, llmModels, jw, jwIndex, vod, briefing, weather, docker];
