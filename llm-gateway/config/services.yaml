@@ -40,7 +40,7 @@ services:
   # scripts/enrich-illustrations.js · enrich-videos.js. 토큰은 /opt/jw-mcp/.env 에도 같은 값.
   jwmcp:
     token_env: LLMGW_TOKEN_JWMCP
-    allow_roles: ["jw_index"]
+    allow_roles: ["jw_index", "jw_index_gemma", "jw_index_q35"]
     rate_limit_per_min: 60
 
   # 예시) BCL Portal 을 붙일 때 — 이 3줄이면 끝
