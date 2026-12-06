@@ -36,6 +36,13 @@ services:
     allow_roles: ["ext_general"]
     rate_limit_per_min: 30
 
+  # jw-mcp 색인 보강 스크립트 (2026-12-06) — 같은 서버(127.0.0.1:8603)에서만 부른다.
+  # scripts/enrich-illustrations.js · enrich-videos.js. 토큰은 /opt/jw-mcp/.env 에도 같은 값.
+  jwmcp:
+    token_env: LLMGW_TOKEN_JWMCP
+    allow_roles: ["jw_index"]
+    rate_limit_per_min: 60
+
   # 예시) BCL Portal 을 붙일 때 — 이 3줄이면 끝
   # bcl:
   #   token_env: LLMGW_TOKEN_BCL
