@@ -144,7 +144,10 @@ function renderIllustrations(box) {
     );
   };
 
+  let gen = 0;
   const load = async () => {
+    // 늦게 도착한 옛 검색 결과가 새 결과를 덮지 않게 마지막 요청만 그린다.
+    const my = ++gen;
     status.textContent = "불러오는 중…";
     const qs = new URLSearchParams();
     for (const [k, v] of Object.entries(state)) if (v !== "" && v != null) qs.set(k, v);
@@ -155,6 +158,7 @@ function renderIllustrations(box) {
     } catch (e) {
       d = { status: "error", error: String(e) };
     }
+    if (my !== gen) return;
     grid.innerHTML = "";
     foot.innerHTML = "";
     if (d.status !== "ok") {
@@ -226,7 +230,7 @@ function renderVideos(box) {
     holder.innerHTML = "";
     if (d.status !== "ok") {
       holder.appendChild(failure(d));
-      return;
+      return false; // 실패 — 다시 펼치면 다시 요청한다
     }
     const tbl = el("table", { class: "table table-sm small mb-0" });
     const tb = el("tbody");
@@ -243,6 +247,7 @@ function renderVideos(box) {
     }
     tbl.appendChild(tb);
     holder.appendChild(tbl);
+    return true;
   };
 
   const row = (v) => {
@@ -251,7 +256,10 @@ function renderVideos(box) {
     const toggle = el("button", { class: "btn btn-sm btn-outline-secondary", type: "button" }, `구간 ${v.segments}`);
     toggle.addEventListener("click", () => {
       holder.classList.toggle("d-none");
-      if (!loaded) { loaded = true; segmentsBox(v, holder); }
+      if (!loaded && !holder.classList.contains("d-none")) {
+        loaded = true;
+        segmentsBox(v, holder).then((ok) => { if (!ok) loaded = false; });
+      }
     });
     const badges = [
       v.duration ? el("span", { class: "badge text-bg-light border" }, v.duration) : null,
@@ -271,7 +279,9 @@ function renderVideos(box) {
     ]);
   };
 
+  let gen = 0;
   const load = async () => {
+    const my = ++gen; // 옛 응답 무시(삽화 쪽과 같은 이유)
     status.textContent = "불러오는 중…";
     const qs = new URLSearchParams();
     for (const [k, v] of Object.entries(state)) if (v !== "" && v != null) qs.set(k, v);
@@ -282,6 +292,7 @@ function renderVideos(box) {
     } catch (e) {
       d = { status: "error", error: String(e) };
     }
+    if (my !== gen) return;
     list.innerHTML = "";
     foot.innerHTML = "";
     if (d.status !== "ok") {
