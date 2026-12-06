@@ -146,14 +146,39 @@ renderRoute();
 // 1분마다 읽어, 문제가 있으면 어느 페이지에 있든 맨 위에 띄운다. API: /api/storage
 const storageBanner = el("div", { id: "storage-banner" });
 content.parentNode.insertBefore(storageBanner, content);
-// 상단 상태 버튼(항상 보임)과, 누르면 펼쳐지는 디스크별 상세
+// 상단 상태 버튼(항상 보임)과, 누르면 뜨는 디스크별 상세 모달.
+// (예전에는 페이지 맨 위에 카드로 펼쳐져 본문을 밀어냈다)
 const storagePill = document.getElementById("storage-pill");
-const storageDetail = el("div", { id: "storage-detail", class: "card shadow-sm mb-3 d-none" });
-content.parentNode.insertBefore(storageDetail, content);
+const storageSub = el("div", { class: "small text-secondary" });
+const storageBody = el("div", { class: "modal-body pt-2" });
+const storageModalEl = el("div", { class: "modal fade", id: "storage-modal", tabindex: "-1",
+                                   "aria-labelledby": "storage-modal-title" },
+  el("div", { class: "modal-dialog modal-dialog-centered modal-lg modal-dialog-scrollable" },
+    el("div", { class: "modal-content" }, [
+      el("div", { class: "modal-header py-2" }, [
+        el("div", {}, [
+          el("h5", { class: "modal-title", id: "storage-modal-title",
+                     html: '<i class="bi bi-device-hdd"></i> 외장 디스크 상태' }),
+          storageSub,
+        ]),
+        el("button", { class: "btn-close", type: "button", "data-bs-dismiss": "modal",
+                       "aria-label": "닫기" }),
+      ]),
+      storageBody,
+      el("div", { class: "modal-footer py-2" },
+        el("button", { class: "btn btn-sm btn-secondary", type: "button",
+                       "data-bs-dismiss": "modal" }, "닫기")),
+    ])));
+document.body.appendChild(storageModalEl);
+const storageModal = new bootstrap.Modal(storageModalEl);
+let storageModalOpen = false;
+storageModalEl.addEventListener("show.bs.modal", () => { storageModalOpen = true; });
+storageModalEl.addEventListener("hidden.bs.modal", () => { storageModalOpen = false; });
 let lastStorage = null;
 storagePill.addEventListener("click", () => {
-  storageDetail.classList.toggle("d-none");
+  storageModalOpen = true;
   renderStorageDetail();
+  storageModal.show();
 });
 
 const PROBLEM_KO = {
@@ -171,17 +196,16 @@ function setPill(tone, text, title) {
 }
 
 function renderStorageDetail() {
-  if (storageDetail.classList.contains("d-none")) return;
-  storageDetail.innerHTML = "";
+  if (!storageModalOpen) return;   // 열려 있을 때만 그린다(1분 갱신도 열린 동안 반영)
   const s = lastStorage;
-  const head = el("div", { class: "card-header d-flex justify-content-between align-items-center" }, [
-    el("span", { html: '<i class="bi bi-device-hdd"></i> 외장 디스크 상태' }),
-    el("span", { class: "small text-secondary" },
-      s && s.monitor_last_run ? `1분마다 점검 · 마지막 ${fmtKst(s.monitor_last_run)}` : "감시 기록 없음"),
-  ]);
-  const body = el("div", { class: "card-body py-2" });
+  storageSub.textContent =
+    s && s.monitor_last_run ? `1분마다 점검 · 마지막 ${fmtKst(s.monitor_last_run)}` : "감시 기록 없음";
+  storageBody.innerHTML = "";
+  const body = storageBody;
   if (!s) {
     body.appendChild(el("div", { class: "small text-secondary" }, "상태를 불러오지 못했습니다."));
+  } else if (!(s.mounts || []).length) {
+    body.appendChild(el("div", { class: "small text-secondary" }, "감시 대상 디스크가 없습니다."));
   } else {
     for (const m of s.mounts || []) {
       const li = m.last_incident;
@@ -196,7 +220,6 @@ function renderStorageDetail() {
       ]));
     }
   }
-  storageDetail.append(head, body);
 }
 
 // 서버 기준 한국 시간으로 표시한다(보는 사람이 중국 등 다른 시간대에 있어도 같은 시각)
