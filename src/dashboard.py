@@ -494,6 +494,16 @@ def build_routes(ctx: AppContext, password: str) -> list[Route]:
         return JSONResponse(await run_in_threadpool(
             jw.videos, dict(request.query_params)))
 
+    async def api_jw_illustration_image(request):
+        """삽화 그림 — jw-mcp 가 wol.jw.org 에서 받아 준 바이트를 그대로 넘긴다."""
+        if (d := _require_auth_json(request)):
+            return d
+        r = await run_in_threadpool(jw.illustration_image, request.path_params["iid"])
+        if r.get("status") != "ok":
+            return JSONResponse(r, status_code=502 if r.get("http_status", 0) != 404 else 404)
+        return Response(r["content"], media_type=r["content_type"],
+                        headers={"Cache-Control": "private, max-age=604800"})
+
     async def api_jw_video_segments(request):
         if (d := _require_auth_json(request)):
             return d
@@ -911,6 +921,7 @@ def build_routes(ctx: AppContext, password: str) -> list[Route]:
         Route("/api/jw/calls", api_jw_calls),
         Route("/api/jw/illustrations", api_jw_illustrations),
         Route("/api/jw/videos", api_jw_videos),
+        Route("/api/jw/illustrations/{iid:int}/image", api_jw_illustration_image),
         Route("/api/jw/videos/{vid:int}/segments", api_jw_video_segments),
         Route("/api/jw/users/status", api_jw_user_status, methods=["POST"]),
         Route("/api/vod", api_vod),

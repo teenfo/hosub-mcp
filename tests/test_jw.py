@@ -22,6 +22,7 @@ class FakeResponse:
         self._payload = payload
         self.status_code = status
         self.content = json.dumps(payload).encode()
+        self.headers = {"content-type": "application/json"}
         self.text = json.dumps(payload)
 
     def json(self):
@@ -231,3 +232,23 @@ def test_색인_목록도_jw_mcp_가_꺼져_있으면_안내로_바뀐다():
         FakeClient.raise_on_call = None
     assert r["status"] == "error"
     assert "jw-mcp" in r["hint"]
+
+
+def test_삽화_그림은_바이트로_넘기고_이미지가_아니면_오류():
+    class ImgResp(FakeResponse):
+        def __init__(self):
+            super().__init__({}, 200)
+            self.content = b"\xff\xd8jpg"
+            self.headers = {"content-type": "image/jpeg"}
+
+    class ImgClient(FakeClient):
+        def request(self, method, url, json=None, headers=None):
+            FakeClient.calls.append((method, url, json, headers))
+            return ImgResp()
+
+    r = jw.illustration_image(12, client_factory=ImgClient)
+    assert r == {"status": "ok", "content": b"\xff\xd8jpg", "content_type": "image/jpeg"}
+    assert FakeClient.calls[-1][1].endswith("/api/dash/illustrations/12/image")
+    # JSON(오류 본문)이 오면 그림으로 넘기지 않는다
+    assert jw.illustration_image(12, client_factory=FakeClient)["status"] == "error"
+    assert jw.illustration_image("1/../x", client_factory=FakeClient)["status"] == "error"

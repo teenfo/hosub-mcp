@@ -55,11 +55,17 @@ function pager(page, size, total, go) {
 // ---------------------------------------------------------------- 삽화
 
 function illusCard(it, onTag) {
+  // 그림은 서버(jw-mcp)를 거쳐 받는다 — 휴대폰 브라우저에서 wol.jw.org 그림이 바로
+  // 안 열리는 일이 있었다(2026-12-06). 깨져도 설명 글이 카드를 덮지 않게 alt 는 비운다.
+  // v= 는 원본 그림 주소에서 뽑은 버전 — 월간 교체로 같은 id 에 다른 그림이 와도
+  // 브라우저 캐시(7일)가 옛 그림을 보여 주지 않게 한다. 서버는 이 값을 쓰지 않는다.
+  const ver = String(it.image || "").split("/").slice(-3).join("-");
+  const src = `/api/jw/illustrations/${encodeURIComponent(it.id)}/image?v=${encodeURIComponent(ver)}`;
   const img = el("img", {
-    src: it.image, alt: it.alt || "", loading: "lazy", referrerpolicy: "no-referrer",
+    src, alt: "", loading: "lazy",
     class: "card-img-top", style: "aspect-ratio:16/10; object-fit:cover; background:#eee",
   });
-  const imgLink = linkOut(it.image_full || it.image, null);
+  const imgLink = linkOut(src, null);
   imgLink.appendChild(img);
 
   const meta = [it.pub_label, it.page ? `${it.page}면` : null, it.paras ? `${it.paras}항` : null]
