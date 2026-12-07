@@ -52,6 +52,39 @@ function pager(page, size, total, go) {
   ]);
 }
 
+// ---------------------------------------------------------------- 그림 모달
+
+let imageModal = null;
+function showImage(src, title, articleUrl) {
+  if (!imageModal) {
+    const titleEl = el("h6", { class: "modal-title text-truncate" });
+    const imgEl = el("img", { alt: "", class: "img-fluid d-block mx-auto",
+                              style: "max-height:75vh; object-fit:contain" });
+    const openEl = linkOut("#", "새 창으로", "btn btn-sm btn-outline-secondary");
+    const articleEl = linkOut("#", "기사 보기", "btn btn-sm btn-outline-primary");
+    const node = el("div", { class: "modal fade", tabindex: "-1" },
+      el("div", { class: "modal-dialog modal-dialog-centered modal-xl" },
+        el("div", { class: "modal-content" }, [
+          el("div", { class: "modal-header py-2" }, [
+            titleEl,
+            el("button", { class: "btn-close", type: "button", "data-bs-dismiss": "modal", "aria-label": "닫기" }),
+          ]),
+          el("div", { class: "modal-body p-2 bg-body-tertiary" }, imgEl),
+          el("div", { class: "modal-footer py-2" }, [articleEl, openEl,
+            el("button", { class: "btn btn-sm btn-secondary", type: "button", "data-bs-dismiss": "modal" }, "닫기")]),
+        ])));
+    document.body.appendChild(node);
+    imageModal = { modal: new bootstrap.Modal(node), titleEl, imgEl, openEl, articleEl };
+  }
+  const m = imageModal;
+  m.titleEl.textContent = title;
+  m.imgEl.src = src;
+  m.openEl.href = src;
+  m.articleEl.href = articleUrl || "#";
+  m.articleEl.classList.toggle("d-none", !articleUrl);
+  m.modal.show();
+}
+
 // ---------------------------------------------------------------- 삽화
 
 function illusCard(it, onTag) {
@@ -65,8 +98,14 @@ function illusCard(it, onTag) {
     src, alt: "", loading: "lazy",
     class: "card-img-top", style: "aspect-ratio:16/10; object-fit:cover; background:#eee",
   });
-  const imgLink = linkOut(src, null);
+  // 그림은 새 창이 아니라 모달로 크게 본다(사용자 요청 2026-12-07). 새 창을 원하면
+  // 모달 안의 "새 창으로" 링크를 쓴다.
+  const imgLink = el("a", { href: src, class: "d-block", role: "button" });
   imgLink.appendChild(img);
+  imgLink.addEventListener("click", (e) => {
+    e.preventDefault();
+    showImage(src, it.caption || it.article_title || "삽화", it.article_url);
+  });
 
   const meta = [it.pub_label, it.page ? `${it.page}면` : null, it.paras ? `${it.paras}항` : null]
     .filter(Boolean).join(" · ");
